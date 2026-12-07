@@ -227,6 +227,7 @@ constexpr uint32_t kVrrLogN = 8192;   // power of two
 VrrEv gVrrLog[kVrrLogN];
 volatile UInt32 gVrrLogIdx = 0;
 int gVrrLogOn = 0;
+int gPsrSleep = 1;
 // VRR at framebuffer start unless intelxefb_vrr=0 says otherwise (-intelxefb_novrr forbids it; debug.intelxefb_vrr=-1 at runtime)
 // VRR at start: -1 follow the display mode (v10l). Until v10k this was 1, i.e. debug.intelxefb_vrr forced on at start, so a
 // fixed-refresh mode ("180 Hz" in Displays) still ran Adaptive-Sync with LFC and the pacer, and the panel's brightness
@@ -510,6 +511,9 @@ private:
 	int fPsrMode = 0;          // 0=off, 1=PSR1 link-standby, 2=PSR1 link-off
 	int fPsrBeforeBlank = 0;
 	int fPsrBeforeSleep = 0;
+	uint32_t fSleepDc5Before = 0, fSleepDc5After = 0;
+	uint32_t fSleepPsrPerfBefore = 0, fSleepPsrPerfAfter = 0;
+	uint32_t fSleepPsrSt = 0, fWakePsrSt = 0, fSleepPwCtl2 = 0;
 	uint8_t fDpcdMaxLane = 0, fDpcdAlpmCap = 0, fDpcdPsrSupp = 0, fDpcdPsrCaps = 0;
 	void dmcLoadFirmware();
 	void dmcClearUnusedPowerWells();
@@ -517,6 +521,7 @@ private:
 	void dmcResume();
 	int dcSetLocked(int state);
 	void psrDisableLocked();
+	int psrEnableLocked(int mode, bool allowBlanked);
 	bool anyVblClient() const {
 		for (int i = 0; i < kVblSlots; i++) if (fVbl[i].proc && fVblOn[i]) return true;
 		return false;
@@ -919,12 +924,20 @@ private:
 		if (!off && fDpmsDown) { dpmsWake(); return; }
 		dispLock();
 		int restorePsr = 0;
+		int sleepPsr = 0;
 		if (off && fPsrMode > 0) {
 			fPsrBeforeBlank = fPsrMode;
+			sleepPsr = fPsrMode;
 			psrDisableLocked();
-		} else if (!off && fPsrBeforeBlank > 0) {
-			restorePsr = fPsrBeforeBlank;
-			fPsrBeforeBlank = 0;
+		} else if (!off) {
+			if (fPsrMode > 0) {
+				restorePsr = fPsrMode;
+				psrDisableLocked();
+				fPsrBeforeBlank = 0;
+			} else if (fPsrBeforeBlank > 0) {
+				restorePsr = fPsrBeforeBlank;
+				fPsrBeforeBlank = 0;
+			}
 		}
 		uint32_t ctl = rd(PLANE_CTL(fPipe));
 		wr(PLANE_CTL(fPipe), off ? ctl & ~kEnable : ctl | kEnable);
@@ -939,8 +952,20 @@ private:
 		}
 		dispUnlock();
 		vblIrqSync(!off);
-		if (restorePsr > 0) (void)psrSet(restorePsr);
-		FBLOG("display %s", off ? "asleep: plane off" : "awake: plane on");
+		if (off && fIsLnl && gPsrSleep && sleepPsr > 0 && fPsrCapable) {
+			// Let the blank (black) frame + hidden cursor latch (~3 frames @ 120 Hz), then re-arm PSR1 Link-Off
+			// so eDP main link powers down and DMC can enter DC5/DC6 while blanked.
+			IOSleep(25);
+			dispLock();
+			if (fBlanked && !fSysSuspended && psrEnableLocked(sleepPsr, true) == 0) {
+				fPsrBeforeBlank = 0;
+			}
+			dispUnlock();
+			vblIrqSync(false);
+		} else if (!off && restorePsr > 0) {
+			(void)psrSet(restorePsr);
+		}
+		FBLOG("display %s (psr=%d)", off ? "asleep: plane off" : "awake: plane on", fPsrMode);
 		// DPMS (debug.intelxefb_dpms=1): asleep also takes the output down -- transcoder, DDI, PLL off, the sink in D3 -- as
 		// Linux's crtc disable does; the wake is a full modeset at the same mode (dpmsWake). Off by default until tested.
 		if (off && gDpms && fAux && !fIsLnl) {
@@ -2171,6 +2196,8 @@ SYSCTL_PROC(_debug, OID_AUTO, intelxefb_dc, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_L
 static int intelxefb_psr SYSCTL_HANDLER_ARGS;
 SYSCTL_PROC(_debug, OID_AUTO, intelxefb_psr, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, nullptr, 0, intelxefb_psr, "I",
             "Xe2_LPD eDP PSR1: 0 = off, 1 = link-standby, 2 = link-off");
+SYSCTL_INT(_debug, OID_AUTO, intelxefb_psr_sleep, CTLFLAG_RW | CTLFLAG_LOCKED, &gPsrSleep, 0,
+           "1 = keep LNL eDP PSR1 Link-Off + DC6 active during display/system sleep so DMC can gate PG1/eDP (0 = disable PSR during sleep)");
 static int intelxefb_dmcinfo SYSCTL_HANDLER_ARGS;
 SYSCTL_PROC(_debug, OID_AUTO, intelxefb_dmcinfo, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, nullptr, 0, intelxefb_dmcinfo, "A",
             "Xe2_LPD DMC, power wells, DC5/DC6 counters and eDP PSR1 status");
@@ -3892,27 +3919,55 @@ void IntelXeFramebuffer::powerEvent(uint32_t event)
 {
 	if (fStopping || fPipe < 0) return;
 	if (fIsLnl) {
-		// Lunar Lake S0 Deep Idle (PCI D0 retained display): keep adopt-only eDP DSC link powered, stop flips/PSR/IRQ,
-		// park cursor and turn backlight off so DMC/DC6 can engage; on wake rewrite PTEs, verify/reload DMC + DC6,
-		// restore pipe colour/gamma/cursor/backlight and re-register display IRQ synchronously before setPowerState(2).
+		// Lunar Lake S0 Deep Idle (PCI D0 retained display): stop flips/IRQ, park cursor and turn backlight off,
+		// then (when debug.intelxefb_psr_sleep=1) re-arm eDP PSR1 Link-Off + DC6 as the final display step so the
+		// eDP main link powers down and DMC can power-gate PW_A / PG1 during sleep. On wake exit DC6/PSR1 cleanly,
+		// rewrite PTEs, verify/reload DMC + DC6, restore pipe colour/gamma/cursor/backlight and re-register IRQ.
 		if (event == 1) {
 			fSuspends++;
 			if (fPmGuardCall) thread_call_cancel(fPmGuardCall);
+			int activePsr = 0;
+			int savedDc = 0;
 			dispLock();
 			fSysSuspended = true;
 			abortPend();
 			if (fVrrOn) vrrDisableLocked("system sleep");
-			if (fPsrMode > 0) {
-				fPsrBeforeSleep = fPsrMode;
-				psrDisableLocked();
+			savedDc = fDcState;
+			activePsr = fPsrMode ? fPsrMode : (fPsrBeforeBlank ? fPsrBeforeBlank : 0);
+			// Temporarily wake DC5/DC6 & PSR1 before reading/writing Pipe A colour, cursor and IRQ registers.
+			if (savedDc > 0 && fDmcAllowed) {
+				uint32_t v = rd(intelxedmc::kDcStateEn);
+				wr(intelxedmc::kDcStateEn, (v & ~intelxedmc::kDcStateEnDc5Dc6Mask) | intelxedmc::kDcStateDisable);
+				(void)rd(intelxedmc::kDcStateEn);
 			}
+			if (fPsrMode > 0) psrDisableLocked();
 			if (!fBlanked && blReady()) (void)blWriteHwLocked(0, false);
 			pipeColorSave();
 			dispUnlock();
 			flipCheck();
 			cursorPark(true);
 			if (fIrqOn) irqRegister(false);
-			FBLOG("LNL system sleep: flips stopped, PSR off, cursor parked, IRQ off, DC%d kept (blank=%d)", fDcState, (int)fBlanked);
+			dispLock();
+			if (savedDc > 0 && fDmcLoaded) (void)dcSetLocked(savedDc);
+			fPsrBeforeSleep = activePsr;
+			if (gPsrSleep && activePsr > 0 && fPsrCapable) {
+				if (psrEnableLocked(activePsr, true) == 0) {
+					// Wait up to 120 ms for PSR1 to capture the blank frame and enter SRDENT (2) / BUFOFF (3).
+					for (int t = 0; t < 120; t += 5) {
+						const uint32_t st = (rd(intelxedmc::kEdpPsrStatusA) >> 29) & 0x7u;
+						if (st == 2u || st == 3u) break;
+						IOSleep(5);
+					}
+				}
+			}
+			fSleepPsrSt = rd(intelxedmc::kEdpPsrStatusA);
+			fSleepDc5Before = rd(intelxedmc::kDg1DmcDebugDc5Count);
+			fSleepPsrPerfBefore = rd(intelxedmc::kEdpPsrPerfCntA) & 0xFFFFFFu;
+			fSleepPwCtl2 = rd(intelxedmc::kPwrWellCtl2);
+			dispUnlock();
+			FBLOG("LNL system sleep: PSR=%d (st=0x%08x %s), DC%d, dc5=%u, perf_ms=%u, pw_ctl2=0x%08x (blank=%d)",
+			      fPsrMode, fSleepPsrSt, intelxedmc::psrStatusName(fSleepPsrSt), fDcState,
+			      fSleepDc5Before, fSleepPsrPerfBefore, fSleepPwCtl2, (int)fBlanked);
 			return;
 		}
 		if (event == 2) { resumeDisplayLnl(); return; }
@@ -4003,6 +4058,22 @@ void IntelXeFramebuffer::resumeDisplayLnl()
 {
 	if (fStopping || fPipe < 0 || !fRegs) return;
 	fResumes++;
+	// Sample DMC DC5 counter before waking DC5/DC6, then cleanly exit DC6 + PSR1 Link-Off before touching
+	// any Pipe A / plane / cursor / gamma register.
+	fSleepDc5After = rd(intelxedmc::kDg1DmcDebugDc5Count);
+	dispLock();
+	if (fDcState > 0 && fDmcAllowed) {
+		uint32_t v = rd(intelxedmc::kDcStateEn);
+		wr(intelxedmc::kDcStateEn, (v & ~intelxedmc::kDcStateEnDc5Dc6Mask) | intelxedmc::kDcStateDisable);
+		(void)rd(intelxedmc::kDcStateEn);
+	}
+	fWakePsrSt = rd(intelxedmc::kEdpPsrStatusA);
+	fSleepPsrPerfAfter = rd(intelxedmc::kEdpPsrPerfCntA) & 0xFFFFFFu;
+	if (fPsrMode > 0) {
+		if (!fPsrBeforeSleep) fPsrBeforeSleep = fPsrMode;
+		psrDisableLocked();
+	}
+	dispUnlock();
 	rewritePtes();
 	dmcResume();
 	dispLock();
@@ -4463,7 +4534,7 @@ bool IntelXeFramebuffer::start(IOService *provider)
 	sysctl_register_oid(&sysctl__debug_intelxefb_link); sysctl_register_oid(&sysctl__debug_intelxefb_linklog);
 	sysctl_register_oid(&sysctl__debug_intelxefb_poke); sysctl_register_oid(&sysctl__debug_intelxefb_dpcd);
 	sysctl_register_oid(&sysctl__debug_intelxefb_bl); sysctl_register_oid(&sysctl__debug_intelxefb_blinfo); sysctl_register_oid(&sysctl__debug_intelxefb_bl_gamma);
-	sysctl_register_oid(&sysctl__debug_intelxefb_dc); sysctl_register_oid(&sysctl__debug_intelxefb_psr); sysctl_register_oid(&sysctl__debug_intelxefb_dmcinfo);
+	sysctl_register_oid(&sysctl__debug_intelxefb_dc); sysctl_register_oid(&sysctl__debug_intelxefb_psr); sysctl_register_oid(&sysctl__debug_intelxefb_psr_sleep); sysctl_register_oid(&sysctl__debug_intelxefb_dmcinfo);
 	sysctl_register_oid(&sysctl__debug_intelxefb_vrr); sysctl_register_oid(&sysctl__debug_intelxefb_vrr_vbl);
 	sysctl_register_oid(&sysctl__debug_intelxefb_vrr_tick_us); sysctl_register_oid(&sysctl__debug_intelxefb_vrr_lfc); sysctl_register_oid(&sysctl__debug_intelxefb_vrr_pace_lo_pct); sysctl_register_oid(&sysctl__debug_intelxefb_vrr_pace_hi_pct);
 	sysctl_register_oid(&sysctl__debug_intelxefb_vrrlog_on); sysctl_register_oid(&sysctl__debug_intelxefb_vrrlog);
@@ -4566,7 +4637,7 @@ void IntelXeFramebuffer::stop(IOService *provider)
 		sysctl_unregister_oid(&sysctl__debug_intelxefb_link); sysctl_unregister_oid(&sysctl__debug_intelxefb_linklog);
 		sysctl_unregister_oid(&sysctl__debug_intelxefb_poke); sysctl_unregister_oid(&sysctl__debug_intelxefb_dpcd);
 		sysctl_unregister_oid(&sysctl__debug_intelxefb_bl); sysctl_unregister_oid(&sysctl__debug_intelxefb_blinfo); sysctl_unregister_oid(&sysctl__debug_intelxefb_bl_gamma);
-		sysctl_unregister_oid(&sysctl__debug_intelxefb_dc); sysctl_unregister_oid(&sysctl__debug_intelxefb_psr); sysctl_unregister_oid(&sysctl__debug_intelxefb_dmcinfo);
+		sysctl_unregister_oid(&sysctl__debug_intelxefb_dc); sysctl_unregister_oid(&sysctl__debug_intelxefb_psr); sysctl_unregister_oid(&sysctl__debug_intelxefb_psr_sleep); sysctl_unregister_oid(&sysctl__debug_intelxefb_dmcinfo);
 		sysctl_unregister_oid(&sysctl__debug_intelxefb_vrr); sysctl_unregister_oid(&sysctl__debug_intelxefb_vrr_vbl);
 		sysctl_unregister_oid(&sysctl__debug_intelxefb_vrr_tick_us); sysctl_unregister_oid(&sysctl__debug_intelxefb_vrr_lfc); sysctl_unregister_oid(&sysctl__debug_intelxefb_vrr_pace_lo_pct); sysctl_unregister_oid(&sysctl__debug_intelxefb_vrr_pace_hi_pct);
 		sysctl_unregister_oid(&sysctl__debug_intelxefb_vrrlog_on); sysctl_unregister_oid(&sysctl__debug_intelxefb_vrrlog);
@@ -6296,6 +6367,7 @@ void IntelXeFramebuffer::dmcInit()
 	int bootPsr = (fPsrCapable && !intelxeBootArg("IntelXeFB", "-intelxefb_nopsr", dummy, sizeof dummy)) ? 2 : 0;
 	(void)intelxeBootArg("IntelXeFB", "intelxefb_dc", &bootDc, sizeof bootDc);
 	(void)intelxeBootArg("IntelXeFB", "intelxefb_psr", &bootPsr, sizeof bootPsr);
+	(void)intelxeBootArg("IntelXeFB", "intelxefb_psr_sleep", &gPsrSleep, sizeof gPsrSleep);
 	if (bootDc > 0) (void)dcSet(bootDc);
 	if (bootPsr > 0) (void)psrSet(bootPsr);
 }
@@ -6377,6 +6449,34 @@ void IntelXeFramebuffer::psrDisableLocked()
 	fPsrMode = 0;
 }
 
+int IntelXeFramebuffer::psrEnableLocked(int mode, bool allowBlanked)
+{
+	if (!fIsLnl || fPipe != 0 || !fRegs || !fAux || !fPsrCapable) return ENOTSUP;
+	if (mode != 1 && mode != 2) return EINVAL;
+	if ((!allowBlanked && fBlanked) || fVrrOn) return EBUSY;
+	const uint32_t vt = fModeVT ? fModeVT : (fVT ? fVT : (fHeight + 120u));
+	const uint32_t ht = fHT ? fHT : (fWidth + 374u);
+	const uint64_t pclkHz = fPclkCur ? fPclkCur : fPclk;
+	const uint32_t pclkKhz = (uint32_t)(pclkHz / 1000ull);
+	const auto cfg = intelxedmc::computePsr1Config(fDpcdMaxLane, fDpcdPsrSupp, fDpcdPsrCaps,
+	                                               fHeight, vt, ht, pclkKhz, mode, false);
+	if (!cfg.valid) return EINVAL;
+	if (fPsrMode > 0) psrDisableLocked();
+
+	uint8_t pre = cfg.dpcdEnPre, en = cfg.dpcdEnCfg;
+	if (dpcd(intelxedmc::kDpcdPsrEnCfg, &pre, 1, true) || dpcd(intelxedmc::kDpcdPsrEnCfg, &en, 1, true)) return EIO;
+	wr(intelxedmc::kEdpPsrDebugA, cfg.psrDebug);
+	uint32_t oldCtl = rd(intelxedmc::kEdpPsrCtlA) & intelxedmc::kPsrRestoreCtxMask;
+	wr(intelxedmc::kEdpPsrCtlA, oldCtl | cfg.psrCtl);
+	(void)rd(intelxedmc::kEdpPsrCtlA);
+	fPsrMode = mode;
+	FBLOG("psr: PSR1 %s enabled%s (DPCD 0170=0x%02x, CTL 0x%08x, DBG 0x%08x, setup %u us / %u lines, setup_frames=%u)",
+	      cfg.linkStandby ? "link-standby" : "link-off", allowBlanked ? " [sleep]" : "", en,
+	      rd(intelxedmc::kEdpPsrCtlA), rd(intelxedmc::kEdpPsrDebugA),
+	      cfg.setupTimeUs, cfg.setupLines, cfg.entrySetupFrames);
+	return 0;
+}
+
 int IntelXeFramebuffer::psrSet(int mode)
 {
 	if (!fIsLnl || fPipe != 0 || !fRegs || !fAux) return ENOTSUP;
@@ -6391,34 +6491,10 @@ int IntelXeFramebuffer::psrSet(int mode)
 		vblIrqSync(true);
 		return 0;
 	}
-	if (!fPsrCapable) { dispUnlock(); return ENOTSUP; }
-	if (fBlanked || fVrrOn) { dispUnlock(); return EBUSY; }
-	const uint32_t vt = fModeVT ? fModeVT : (fVT ? fVT : (fHeight + 120u));
-	const uint32_t ht = fHT ? fHT : (fWidth + 374u);
-	const uint64_t pclkHz = fPclkCur ? fPclkCur : fPclk;
-	const uint32_t pclkKhz = (uint32_t)(pclkHz / 1000ull);
-	const auto cfg = intelxedmc::computePsr1Config(fDpcdMaxLane, fDpcdPsrSupp, fDpcdPsrCaps,
-	                                               fHeight, vt, ht, pclkKhz, mode, false);
-	if (!cfg.valid) { dispUnlock(); return EINVAL; }
-	if (fPsrMode > 0) psrDisableLocked();
-
-	uint8_t pre = cfg.dpcdEnPre, en = cfg.dpcdEnCfg;
-	if (dpcd(intelxedmc::kDpcdPsrEnCfg, &pre, 1, true) || dpcd(intelxedmc::kDpcdPsrEnCfg, &en, 1, true)) {
-		dispUnlock();
-		return EIO;
-	}
-	wr(intelxedmc::kEdpPsrDebugA, cfg.psrDebug);
-	uint32_t oldCtl = rd(intelxedmc::kEdpPsrCtlA) & intelxedmc::kPsrRestoreCtxMask;
-	wr(intelxedmc::kEdpPsrCtlA, oldCtl | cfg.psrCtl);
-	(void)rd(intelxedmc::kEdpPsrCtlA);
-	fPsrMode = mode;
-	FBLOG("psr: PSR1 %s enabled (DPCD 0170=0x%02x, CTL 0x%08x, DBG 0x%08x, setup %u us / %u lines, setup_frames=%u)",
-	      cfg.linkStandby ? "link-standby" : "link-off", en,
-	      rd(intelxedmc::kEdpPsrCtlA), rd(intelxedmc::kEdpPsrDebugA),
-	      cfg.setupTimeUs, cfg.setupLines, cfg.entrySetupFrames);
+	const int err = psrEnableLocked(mode, false);
 	dispUnlock();
-	vblIrqSync(false);
-	return 0;
+	if (!err) vblIrqSync(false);
+	return err;
 }
 
 int IntelXeFramebuffer::dmcInfo(char *buf, size_t len)
@@ -6436,14 +6512,20 @@ int IntelXeFramebuffer::dmcInfo(char *buf, size_t len)
 	const uint32_t pst  = rd(intelxedmc::kEdpPsrStatusA);
 	const uint32_t pcnt = rd(intelxedmc::kEdpPsrPerfCntA) & 0xFFFFFFu;
 	const uint32_t imr  = rd(DE_PIPE_IMR(fPipe));
+	const uint32_t dc5d = fSleepDc5After - fSleepDc5Before;
+	const uint32_t perfd = (fSleepPsrPerfAfter - fSleepPsrPerfBefore) & 0xFFFFFFu;
 	return snprintf(buf, len,
 		"dmc loaded=%d v%u.%u writes=%u ssp=0x%08x htp=0x%08x | pw_ctl2=0x%08x cleared=0x%08x | "
 		"dc=%d dc_en=0x%08x dc5_cnt=%u dc3co_cnt=%u | "
-		"psr=%d cap=%d (dpcd 0002=0x%02x 002e=0x%02x 0070=0x%02x 0071=0x%02x) ctl=0x%08x st=0x%08x(%s) perf_ms=%u | vbl_on=0x%x masked=%d imr=0x%08x",
+		"psr=%d cap=%d (dpcd 0002=0x%02x 002e=0x%02x 0070=0x%02x 0071=0x%02x) ctl=0x%08x st=0x%08x(%s) perf_ms=%u | "
+		"vbl_on=0x%x masked=%d imr=0x%08x | "
+		"sleep(psr_sleep=%d n=%u): psr=0x%08x(%s)->0x%08x(%s) dc5_d=%u psr_ms_d=%u pw2=0x%08x",
 		(int)fDmcLoaded, fDmcVer >> 16, fDmcVer & 0xffffu, fDmcWrites, ssp, htp,
 		pw2, fPwClearedMask, fDcState, dcEn, dc5, dc3,
 		fPsrMode, (int)fPsrCapable, fDpcdMaxLane, fDpcdAlpmCap, fDpcdPsrSupp, fDpcdPsrCaps,
-		pctl, pst, intelxedmc::psrStatusName(pst), pcnt, vblMask, (int)fVblMasked, imr);
+		pctl, pst, intelxedmc::psrStatusName(pst), pcnt, vblMask, (int)fVblMasked, imr,
+		gPsrSleep, fSuspends, fSleepPsrSt, intelxedmc::psrStatusName(fSleepPsrSt),
+		fWakePsrSt, intelxedmc::psrStatusName(fWakePsrSt), dc5d, perfd, fSleepPwCtl2);
 }
 
 static int intelxefb_dc SYSCTL_HANDLER_ARGS
@@ -6469,7 +6551,7 @@ static int intelxefb_psr SYSCTL_HANDLER_ARGS
 static int intelxefb_dmcinfo SYSCTL_HANDLER_ARGS
 {
 	if (!gThumbFB) return ENODEV;
-	char b[512];
+	char b[768];
 	int n = gThumbFB->dmcInfo(b, sizeof b);
 	if (n < 0) n = 0; if (n > (int)sizeof b - 1) n = (int)sizeof b - 1;
 	return SYSCTL_OUT(req, b, (size_t)n + 1);
