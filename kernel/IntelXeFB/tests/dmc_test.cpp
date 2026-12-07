@@ -201,10 +201,49 @@ static void testRealBlob(const char *path) {
 	       path, fw.version >> 16, fw.version & 0xffffu, totalWrites, mainEvtEnabled, pipeEvtEnabled);
 }
 
+static void testDc9AndXe2LpdHelpers() {
+	// DC9 & disable-all-events sequence
+	check(kDcStateEnDc9 == 0x8u, "DC_STATE_EN_DC9 is bit 3");
+	uint32_t evtCtlWrites = 0, evtHtpWrites = 0;
+	const uint32_t nDis = emitDisableEvents([&](uint32_t reg, uint32_t val) {
+		if (val == kDmcEvtDisabled) evtCtlWrites++;
+		else if (val == 0u) evtHtpWrites++;
+		(void)reg;
+	});
+	check(nDis == kMaxDmcIds * kDmcEvtCount * 2u, "emitDisableEvents covers all 5 DMCs x 8 handlers");
+	check(evtCtlWrites == kMaxDmcIds * kDmcEvtCount, "all 40 EVT_CTL written with kDmcEvtDisabled");
+	check(evtHtpWrites == kMaxDmcIds * kDmcEvtCount, "all 40 EVT_HTP zeroed");
+
+	// Xe2_LPD PICA port index remap (matches live H3C MegaBook 14 dump!)
+	check(xe2lpdPortIdx(0) == 7, "PORT_A -> PICA idx 7");
+	check(xe2lpdPortIdx(1) == 8, "PORT_B -> PICA idx 8");
+	check(xe2lpdPortIdx(3) == 3, "PORT_TC1 -> PICA idx 3");
+	check(xe2lpdPortIdx(6) == 6, "PORT_TC4 -> PICA idx 6");
+	check(xe2lpdPortBufCtl1(0) == 0x16FA00u, "PORT_BUF_CTL1_A_LNL == 0x16FA00");
+	check(xe2lpdPortClockCtl(0) == 0x16FA60u, "PORT_CLOCK_CTL_A_LNL == 0x16FA60");
+	check(xe2lpdAuxCtl(0) == 0x16FA10u, "AUX_A_LNL == 0x16FA10");
+	check(xe2lpdPortBufCtl1(1) == 0x16FC00u, "PORT_BUF_CTL1_B_LNL == 0x16FC00");
+	check(xe2lpdPortBufCtl1(3) == 0x16F200u, "PORT_BUF_CTL1_TC1 == 0x16F200");
+
+	// Pipe A..C DSC base offsets (matches live Pipe A 0x78000/0x78070/0x78170 dump!)
+	check(dscPipeBase(0) == 0x78000u, "Pipe A DSC base == 0x78000");
+	check(dscPipeBase(1) == 0x78200u, "Pipe B DSC base == 0x78200");
+	check(dscPipeBase(2) == 0x78400u, "Pipe C DSC base == 0x78400");
+
+	// eDP 1.4+ DPCD 0x0010 link rate decoding (live panel: 0x78, 0x69 -> 540000 kHz HBR2)
+	check(edpRateKhzFromDpcd(0x78u, 0x69u) == 540000u, "eDP DPCD 78 69 -> 540000 kHz HBR2");
+	check(edpRateKhzFromDpcd(0xBCu, 0x34u) == 270000u, "eDP DPCD bc 34 -> 270000 kHz HBR1");
+	check(edpRateKhzFromDpcd(0xA4u, 0x1Fu) == 162000u, "eDP DPCD a4 1f -> 162000 kHz RBR");
+
+	// CDCLK bypass ctl on Xe2_LPD (live CDCLK_CTL = 0x02380000 -> 0x00380000)
+	check(cdclkBypassCtl(0x02380000u) == 0x00380000u, "CDCLK_CTL bypass clears bit 25 and keeps pipe=none");
+}
+
 int main(int argc, char **argv) {
 	testSyntheticDmc();
 	testPowerWells();
 	testPsr1();
+	testDc9AndXe2LpdHelpers();
 	if (argc > 1) testRealBlob(argv[1]);
 	printf("dmc_test: %d checks, %d failed\n", gChecks, gFails);
 	return gFails ? 1 : 0;

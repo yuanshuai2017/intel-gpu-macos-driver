@@ -356,6 +356,14 @@ bool xeStolenAlloc(uint64_t len, uint64_t align, uint64_t *offOut, uint64_t *gpu
 extern int gMediaSlpc;
 extern int gSlpcMin, gSlpcMax, gSlpcIgnoreEff, gSlpcStrategy, gSlpcProfile, gSlpcParamId, gSlpcParamVal;
 extern int gGucRc, gRc6Ctl, gFwHold, gMmioAddr, gRangeInval, gHugePages, gCtxPolicies, gJobTimeoutMs, gRcYield;
+extern int gSuspendRc6, gSuspendD3Hot;
+struct XeSleepDiag {
+	uint16_t pmCapOff, pmc, pmcsrBefore, pmcsrSleep, pmcsrWake;
+	uint32_t rc6Before, rc6After, mc6Before, mc6After;
+	uint32_t wp1Before, wp1After, mwp1Before, mwp1After;
+	uint8_t d3hotActive, d3hotAttempted, rc6Applied;
+};
+extern XeSleepDiag gSleepDiag;
 // rb7o: debug.intelxe.vcs_single (boot-arg -intelxe_vcssingle): 1 = new video queues on their first placement only (before rb7o)
 extern int gVcsSingle;
 extern int gTlbEveryBatch;   // rb7k

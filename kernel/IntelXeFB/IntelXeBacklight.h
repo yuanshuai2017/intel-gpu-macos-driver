@@ -16,6 +16,8 @@
 namespace xebl {
 
 // DPCD addresses
+constexpr uint32_t kDpcdSourceOui         = 0x300;   // Intel Source OUI { 0x00, 0xAA, 0x01 } (must rewrite after PPS0 power-off!)
+constexpr uint8_t  kIntelSourceOui[3]     = { 0x00, 0xAA, 0x01 };
 constexpr uint32_t kDpcdIntelHdrCap0      = 0x340;
 constexpr uint32_t kDpcdIntelHdrCap1      = 0x341;
 constexpr uint32_t kDpcdIntelHdrCap2      = 0x342;

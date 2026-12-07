@@ -719,6 +719,10 @@ SYSCTL_INT(_debug_intelxe, OID_AUTO, slpc_param_id, CTLFLAG_RW, &gSlpcParamId, 0
 SYSCTL_INT(_debug_intelxe, OID_AUTO, slpc_param_val, CTLFLAG_RW, &gSlpcParamVal, 0, "its value (-1 = unset)");
 SYSCTL_INT(_debug_intelxe, OID_AUTO, gucrc, CTLFLAG_RW, &gGucRc, 0, "GuC RC: -1 not sent, 0 host, 1 firmware (default, Linux)");
 SYSCTL_INT(_debug_intelxe, OID_AUTO, rc6, CTLFLAG_RW, &gRc6Ctl, 0, "RC_CONTROL: -1 untouched, 0 RC6 off, 1 host RC6 (step 19)");
+int gSuspendRc6 = 0, gSuspendD3Hot = 1;
+XeSleepDiag gSleepDiag = {};
+SYSCTL_INT(_debug_intelxe, OID_AUTO, suspend_rc6, CTLFLAG_RW, &gSuspendRc6, 0, "LNL sleep exp 2A: 1 = enable host RC_CONTROL on GT0+Media GT1 after GuC soft-reset in gpuSuspend (default 0)");
+SYSCTL_INT(_debug_intelxe, OID_AUTO, suspend_d3hot, CTLFLAG_RW, &gSuspendD3Hot, 0, "LNL sleep: 1 = put integrated GFX0 into PCI D3hot at end of gpuSuspend if No_Soft_Reset=1 (default 1)");
 SYSCTL_INT(_debug_intelxe, OID_AUTO, mmio_addr, CTLFLAG_RW, &gMmioAddr, 0, "BAR0 offset step 20 reads");
 static int fwHoldHandler SYSCTL_HANDLER_ARGS {
 	int v = gFwHold, err = sysctl_handle_int(oidp, &v, 0, req);
@@ -843,6 +847,7 @@ static int dumpHandler SYSCTL_HANDLER_ARGS {
 		&sysctl__debug_intelxe_freq, &sysctl__debug_intelxe_freq_manual, &sysctl__debug_intelxe_slpc_min,
 		&sysctl__debug_intelxe_slpc_max, &sysctl__debug_intelxe_slpc_ignore_eff, &sysctl__debug_intelxe_slpc_strategy,
 		&sysctl__debug_intelxe_slpc_profile, &sysctl__debug_intelxe_gucrc, &sysctl__debug_intelxe_rc6,
+		&sysctl__debug_intelxe_suspend_rc6, &sysctl__debug_intelxe_suspend_d3hot,
 	};
 	constexpr size_t kLen = 32768;
 	char *b = static_cast<char *>(IOMalloc(kLen));
@@ -911,7 +916,7 @@ static int dumpHandler SYSCTL_HANDLER_ARGS {
 SYSCTL_PROC(_debug_intelxe, OID_AUTO, dump, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_ANYBODY, nullptr, 0, dumpHandler, "A",
 	"all read-only state in one call (tools/report)");
 #define INTELXE_PM_OIDS(X) X(slpc_min) X(slpc_max) X(slpc_ignore_eff) X(slpc_strategy) X(slpc_profile) X(slpc_param_id) \
-	X(slpc_param_val) X(gucrc) X(rc6) X(mmio_addr) X(fw_hold) X(slpc_boost) X(slpc_boost_ms) X(disp_boost) X(disp_boost_ms) \
+	X(slpc_param_val) X(gucrc) X(rc6) X(suspend_rc6) X(suspend_d3hot) X(mmio_addr) X(fw_hold) X(slpc_boost) X(slpc_boost_ms) X(disp_boost) X(disp_boost_ms) \
 	X(disp_boost_misses) X(disp_boost_mhz) X(disp_boost_idle_ms) X(disp_boost_stats)
 #define INTELXE_REG_OID(n) sysctl_register_oid(&sysctl__debug_intelxe_##n);
 #define INTELXE_UNREG_OID(n) sysctl_unregister_oid(&sysctl__debug_intelxe_##n);
@@ -975,6 +980,8 @@ bool IntelXe::start(IOService *provider) {
 	if (intelxeBootArg("IntelXe", "intelxe_ws_high_prio", &wshp, sizeof(wshp))) gWsHighPrio = wshp ? 1 : 0;
 	int sp = 1;
 	if (intelxeBootArg("IntelXe", "intelxe_sys_pool", &sp, sizeof(sp))) gSysPool = sp ? 1 : 0;
+	int sd3 = gSuspendD3Hot;
+	if (intelxeBootArg("IntelXe", "intelxe_suspend_d3hot", &sd3, sizeof(sd3))) gSuspendD3Hot = sd3 ? 1 : 0;
 	// IntelXe Manager's power settings, kept in NVRAM, read before SLPC starts (xe_core.cpp sends them at its init):
 	// intelxe-gpu-profile 0 base / 1 power saving (SLPC_PARAM_POWER_PROFILE), intelxe-gpu-min-mhz and intelxe-gpu-max-mhz
 	// (SLPC global min / max; 0 = the default). "ok" or anything not a number counts as absent.
@@ -1220,6 +1227,16 @@ bool IntelXe::start(IOService *provider) {
 	// DMA: the mapper the platform assigned to this device (AppleVTD domain), as AirportItlwm's ItlDma takes it.
 	gDmaMapper = IOMapper::copyMapperForDevice(pci);
 	pcieExtTags(true);   // before the bring-up's first DMA (GuC load)
+	{
+		uint8_t pm = 0;
+		if (pci->findPCICapability(kIOPCIPowerManagementCapability, &pm) && pm) {
+			gSleepDiag.pmCapOff = pm;
+			gSleepDiag.pmc = pci->configRead16((UInt8)(pm + 2));
+			gSleepDiag.pmcsrBefore = pci->configRead16((UInt8)(pm + 4));
+			say("PCI PM cap at 0x%02x: PMC 0x%04x, PMCSR 0x%04x (NoSoftRst=%u, D%u)\n",
+				pm, gSleepDiag.pmc, gSleepDiag.pmcsrBefore, (gSleepDiag.pmcsrBefore >> 3) & 1u, gSleepDiag.pmcsrBefore & 3u);
+		}
+	}
 	pwrLock = IORecursiveLockAlloc();
 	if (!intelxeBootArg("IntelXe", "-intelxe_lazy", dummy, sizeof(dummy))) bringUpAsync();
 	else if ((guardCall = thread_call_allocate_with_options([](thread_call_param_t p0, thread_call_param_t) {
@@ -2376,6 +2393,12 @@ IOReturn IntelXe::setPowerState(unsigned long ordinal, IOService *) {
 void IntelXe::gpuSuspend() {
 	if (!up || !mapBar0()) return;
 	if (forcewake(true)) {
+		if (!xePlatformHasVram(gXePlat)) {
+			// Flush dirty L2/L3/Flat-CCS cache lines to DRAM before GuC soft-reset and RC6/D3hot.
+			wr(0xb404, 1);   // XE2_GLOBAL_INVAL
+			uint32_t gi = 0;
+			waitFor(0xb404, 1, 0, 1000, &gi);
+		}
 		uint32_t a[1] = {0x5507}, reply = 0;   // XE_GUC_ACTION_CLIENT_SOFT_RESET
 		const int err = mmioSend(a, 1, &reply);
 		forcewake(false);
@@ -2386,6 +2409,25 @@ void IntelXe::gpuSuspend() {
 		const int err = mmioSend(a, 1, &reply, MEDIA_GT_GSI_OFFSET);
 		forcewake(false, MEDIA_GT_GSI_OFFSET);
 		say("suspend: media GuC soft reset %d\n", err);
+	}
+	gSleepDiag.rc6Applied = 0;
+	if (gSuspendRc6 == 1 && !xePlatformHasVram(gXePlat)) {
+		// Exp 2A: keep GT0 RC6 and Media GT1 MC6 enabled via host RC_CONTROL while GuC is soft-reset in D0.
+		if (forcewake(true, 0)) {
+			wr(0xa0ac, 0x19);
+			wr(0xa090, 1u << 31 | 1u << 28 | 1u << 18);   // HW_ENABLE | TO_MODE | RC6_ENABLE
+			wr(0xa210, 1u << 0);                          // RENDER_POWERGATE_ENABLE
+			forcewake(false, 0);
+		}
+		if (forcewake(true, MEDIA_GT_GSI_OFFSET)) {
+			wr(MEDIA_GT_GSI_OFFSET + 0xa0ac, 0x19);
+			wr(MEDIA_GT_GSI_OFFSET + 0xa090, 1u << 31 | 1u << 28 | 1u << 18);
+			wr(MEDIA_GT_GSI_OFFSET + 0xa210, 0x1au);      // MEDIA + VCS0 PG
+			forcewake(false, MEDIA_GT_GSI_OFFSET);
+		}
+		IOSleep(5);
+		gSleepDiag.rc6Applied = 1;
+		say("suspend: host RC_CONTROL enabled on GT0 + Media GT1 (suspend_rc6=1)\n");
 	}
 	if (gFwHold) fwHold(false);   // release debug forcewake hold so GT0 RC6 / Media MC6 can engage during sleep
 	if (irqOn) wr(0x190008, 0);   // DG1_MSTR_TILE_INTR
@@ -2398,6 +2440,20 @@ void IntelXe::gpuSuspend() {
 			f0, f1, me, ack0, ack1);
 	else
 		say("suspend: forcewake clear (ack GT 0x%x, media 0x%x)\n", ack0, ack1);
+	// Sample always-on GT0 RC6, Media MC6, C-state WP1 and PCI PMCSR before sleep (no forcewake taken).
+	gSleepDiag.rc6Before = rd(0x138108);
+	gSleepDiag.mc6Before = rd(0x138048);
+	gSleepDiag.wp1Before = rd(0xc60);
+	gSleepDiag.mwp1Before = rd(MEDIA_GT_GSI_OFFSET + 0xc60);
+	uint8_t pm = (uint8_t)gSleepDiag.pmCapOff;
+	if (!pm && pci->findPCICapability(kIOPCIPowerManagementCapability, &pm) && pm) {
+		gSleepDiag.pmCapOff = pm;
+		gSleepDiag.pmc = pci->configRead16((UInt8)(pm + 2));
+	}
+	gSleepDiag.pmcsrBefore = pm ? pci->configRead16((UInt8)(pm + 4)) : 0;
+	gSleepDiag.pmcsrSleep = gSleepDiag.pmcsrBefore;
+	gSleepDiag.d3hotActive = 0;
+	gSleepDiag.d3hotAttempted = 0;
 	// The energy counters may restart while the card is off: the first reading after resume only re-bases them. Set
 	// together with `suspended` under gPmtLock, so that no PMT read between the two takes the re-base before sleep.
 	IOLockLock(gPmtLock);
@@ -2406,6 +2462,22 @@ void IntelXe::gpuSuspend() {
 	suspended = true;
 	IOLockUnlock(gPcodeLock);
 	IOLockUnlock(gPmtLock);
+	// Exp 2B (opt-in via debug.intelxe.suspend_d3hot=1): enter PCI D3hot after suspended=true so no BAR0 MMIO occurs
+	// while in D3hot; guarded strictly by No_Soft_Reset==1 and integrated-GPU check.
+	if (gSuspendD3Hot == 1 && !xePlatformHasVram(gXePlat)) {
+		gSleepDiag.d3hotAttempted = 1;
+		if (pm && (gSleepDiag.pmcsrBefore & (1u << 3))) {
+			pci->configWrite16((UInt8)(pm + 4), (uint16_t)((gSleepDiag.pmcsrBefore & ~3u) | 3u));
+			IOSleep(10);
+			gSleepDiag.pmcsrSleep = pci->configRead16((UInt8)(pm + 4));
+			gSleepDiag.d3hotActive = ((gSleepDiag.pmcsrSleep & 3u) == 3u) ? 1 : 0;
+			say("suspend: GFX0 PCI D3hot %s (PMCSR 0x%04x -> 0x%04x, NoSoftRst=1)\n",
+				gSleepDiag.d3hotActive ? "entered" : "FAILED", gSleepDiag.pmcsrBefore, gSleepDiag.pmcsrSleep);
+		} else {
+			say("suspend: GFX0 PCI D3hot refused (pm=0x%02x PMCSR=0x%04x NoSoftRst=%u)\n",
+				pm, gSleepDiag.pmcsrBefore, (gSleepDiag.pmcsrBefore >> 3) & 1u);
+		}
+	}
 }
 
 // D3cold clears the forcewake requests in the hardware, but not our reference counts: a domain still referenced at
@@ -2438,6 +2510,19 @@ void IntelXe::forcewakeRestore() {
 // the GuC loaded as at bring-up (WOPCM is programmed again if it lost its lock), SLPC and GuC RC, interrupts. The
 // caller (xeResume) rewrites the page tables, registers the queues again and restores the VRAM. gDevLock.
 int IntelXe::gpuResume() {
+	if (gSleepDiag.d3hotActive && gSleepDiag.pmCapOff) {
+		const uint8_t pm = (uint8_t)gSleepDiag.pmCapOff;
+		const uint16_t cur = pci->configRead16((UInt8)(pm + 4));
+		pci->configWrite16((UInt8)(pm + 4), (uint16_t)(cur & ~3u));   // restore PCI D0 before any BAR0 MMIO
+		IOSleep(10);
+		pci->setMemoryEnable(true);
+		pci->setBusMasterEnable(true);
+		gSleepDiag.pmcsrWake = pci->configRead16((UInt8)(pm + 4));
+		gSleepDiag.d3hotActive = 0;
+		say("resume: GFX0 PCI D3hot -> D%u (PMCSR 0x%04x -> 0x%04x)\n", gSleepDiag.pmcsrWake & 3u, cur, gSleepDiag.pmcsrWake);
+	} else if (gSleepDiag.pmCapOff) {
+		gSleepDiag.pmcsrWake = pci->configRead16((UInt8)(gSleepDiag.pmCapOff + 4));
+	}
 	if (rebarOff && rebarN) {
 		bool changed = false;
 		for (uint32_t i = 0; i < rebarN && i < 6; i++)
@@ -2463,6 +2548,16 @@ int IntelXe::gpuResume() {
 		if (err) IOSleep(100);
 	}
 	if (err) return err;
+	gSleepDiag.rc6After = rd(0x138108);
+	gSleepDiag.mc6After = rd(0x138048);
+	gSleepDiag.wp1After = rd(0xc60);
+	gSleepDiag.mwp1After = rd(MEDIA_GT_GSI_OFFSET + 0xc60);
+	if (gSleepDiag.rc6Applied) {
+		// Hand RC6 control cleanly back to GuC RC firmware on wake.
+		if (forcewake(true, 0)) { wr(0xa090, 0); forcewake(false, 0); }
+		if (forcewake(true, MEDIA_GT_GSI_OFFSET)) { wr(MEDIA_GT_GSI_OFFSET + 0xa090, 0); forcewake(false, MEDIA_GT_GSI_OFFSET); }
+		gSleepDiag.rc6Applied = 0;
+	}
 	forcewakeRestore();   // after pcode reports the device ready: the GT acks only then
 	if (gGgttLock) {
 		IOLockLock(gGgttLock);
