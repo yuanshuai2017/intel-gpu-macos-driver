@@ -25,6 +25,7 @@ static constexpr uint32_t kDcStateEn           = 0x45504u;
 static constexpr uint32_t kDcStateDebug        = 0x45520u;
 static constexpr uint32_t kGen9ClkgateDis0     = 0x46530u; // Wa_16015201720
 static constexpr uint32_t kMtlPipedmcControl   = 0x45250u;
+static constexpr uint32_t kSouthDspclkGateD    = 0xC2020u; // Wa_15013987218
 static constexpr uint32_t kDmcSspBase          = 0x8F074u;
 static constexpr uint32_t kDmcHtpSkl           = 0x8F004u;
 static constexpr uint32_t kDg1DmcDebugDc5Count = 0x134154u; // Display >= 14 DC5 counter
@@ -33,12 +34,15 @@ static constexpr uint32_t kDg1DmcDebug3        = 0x13415Cu; // Display >= 14 DC3
 // GEN9_CLKGATE_DIS_0 bits (Wa_16015201720: Display >= 14)
 static constexpr uint32_t kMtlPipedmcGatingDisA = 1u << 15;
 static constexpr uint32_t kMtlPipedmcGatingDisB = 1u << 14;
+// SOUTH_DSPCLK_GATE_D bits (Wa_15013987218: Display 20.00)
+static constexpr uint32_t kPchGmbusUnitClkgateDis = 1u << 31;
 
 // DC_STATE_EN (0x45504) values
 static constexpr uint32_t kDcStateDisable      = 0u;
 static constexpr uint32_t kDcStateEnUptoDc5    = 1u << 0;
 static constexpr uint32_t kDcStateEnUptoDc6    = 2u << 0;
 static constexpr uint32_t kDcStateEnDc5Dc6Mask = 0x3u;
+static constexpr uint32_t kDcStateEnDc9        = 1u << 3;
 static constexpr uint32_t kDcStateEnDc3co      = 1u << 30;
 static constexpr uint32_t kDcStateDc3coStatus  = 1u << 29;
 
@@ -272,6 +276,61 @@ static inline uint32_t emitLoadWrites(const Firmware &fw, WriteFn &&wr) {
 		}
 	}
 	return count;
+}
+
+// Disable all 8 event handlers on all 5 DMCs (Main + Pipe A..D), matching Linux
+// `intel_dmc_disable_program()` -> `disable_all_event_handlers()` before DC9.
+template <typename WriteFn>
+static inline uint32_t emitDisableEvents(WriteFn &&wr) {
+	uint32_t count = 0;
+	for (uint32_t id = 0; id < kMaxDmcIds; id++) {
+		const uint32_t base = dmcRegBase(id);
+		for (uint32_t h = 0; h < kDmcEvtCount; h++) {
+			wr(base + kDmcEvtCtlOff + 4u * h, kDmcEvtDisabled);
+			wr(base + kDmcEvtHtpOff + 4u * h, 0u);
+			count += 2u;
+		}
+	}
+	return count;
+}
+
+// ---- Xe2_LPD (Display 20.00) PICA port remap, DSC, eDP rate & CDCLK helpers -------
+
+// __xe2lpd_port_idx(port) from Linux intel_cx0_phy_regs.h:
+// PORT_A (0) -> 7 (0x16FA00), PORT_B (1) -> 8 (0x16FC00), PORT_TC1..4 (3..6) -> 3..6.
+static inline constexpr int xe2lpdPortIdx(int port) {
+	return port >= 3 ? port : (7 + port);
+}
+
+static inline constexpr uint32_t xe2lpdPortBufCtl1(int port) {
+	return 0x16F200u + (uint32_t)(xe2lpdPortIdx(port) - 3) * 0x200u;
+}
+
+static inline constexpr uint32_t xe2lpdPortClockCtl(int port) {
+	return xe2lpdPortBufCtl1(port) + 0x60u;
+}
+
+static inline constexpr uint32_t xe2lpdAuxCtl(int port) {
+	return xe2lpdPortBufCtl1(port) + 0x10u;
+}
+
+// Pipe A..D DSC register block base (Linux intel_vdsc_regs.h: Pipe A = 0x78000, step 0x200).
+// Within a pipe block: DSS_CTL1=+0x00, DSS_CTL2=+0x04, DSC0 RC_RANGE=+0x08..+0x24,
+// DSC0 RC_BUF_THRESH=+0x54..+0x60, DSC0 PPS0..18=+0x70..+0xB8; DSC1 is +0x100.
+static inline constexpr uint32_t dscPipeBase(int pipe) {
+	return 0x78000u + (uint32_t)pipe * 0x200u;
+}
+
+// Decode VESA eDP 1.4+ DPCD 0x0010..0x001F link rate entry (little-endian 16-bit value
+// in units of 200 kHz bit rate -> 10b symbol clock in kHz = raw * 20).
+static inline constexpr uint32_t edpRateKhzFromDpcd(uint8_t lo, uint8_t hi) {
+	return ((uint32_t)lo | ((uint32_t)hi << 8)) * 20u;
+}
+
+// Compute CDCLK_CTL bypass value on Xe2_LPD (clear MDCLK_SOURCE_SEL_CDCLK_PLL bit 25,
+// keep CD2X_PIPE_NONE bits 21:19 = 7, matching Linux bxt_cdclk_uninit_hw).
+static inline constexpr uint32_t cdclkBypassCtl(uint32_t savedCdclkCtl) {
+	return (savedCdclkCtl & ~(1u << 25)) | (7u << 19);
 }
 
 // ---- eDP PSR1 registers & configuration calculator (Xe2_LPD / Display 20.00) ------

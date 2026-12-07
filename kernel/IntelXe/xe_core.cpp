@@ -12451,14 +12451,24 @@ int xeStatsString(char *out, size_t len) {
 	IOLockLock(gResLock);
 	for (XeBo *bo : gPinBos) pinsNow += bo ? 1 : 0;
 	IOLockUnlock(gResLock);
+	const uint64_t sleepRc6Ms = (uint64_t)(uint32_t)(gSleepDiag.rc6After - gSleepDiag.rc6Before) * 128ull / 100000ull;
+	const uint64_t sleepMc6Ms = (uint64_t)(uint32_t)(gSleepDiag.mc6After - gSleepDiag.mc6Before) * 128ull / 100000ull;
 	const int head = snprintf(out, len,
 		"system sleep: suspends %u, resumes %u; last: %u VRAM BOs saved (%u only through a scan-out pin), %llu MB, %u "
 		"without a backup, save copy %d; device resume %d, %u restored, restore copy %d; scan-out pins now %u (table full %u); "
 		"copy windows sealed with an awaited invalidation %u, timed out %u\n"
+		"sleep diag (suspend_rc6=%d suspend_d3hot=%d): GT0 RC6 %llu ms (WP1 c%u->c%u), Media MC6 %llu ms (WP1 c%u->c%u); "
+		"PCI PM cap 0x%02x PMC 0x%04x NoSoftRst %u PMCSR 0x%04x->0x%04x->0x%04x\n"
 		"LRCs: %u in VRAM, %u in system memory (debug.intelxe.lrc_vram %d), VRAM asked but not had %u; last sleep: %u saved, %u "
 		"without memory\n",
 		gPmSt.suspends, gPmSt.resumes, gPmSt.bos, gPmSt.pinned, gPmSt.mb, gPmSt.lost, gPmSt.saveErr, gPmSt.devErr,
-		gPmSt.restored, gPmSt.restoreErr, pinsNow, gPinOverflow, gPmSt.sealWaits, gPmSt.sealTimeouts, gLrcVramN, gLrcSysN, gLrcVram, gLrcVramFallbacks, gLrcSaved,
+		gPmSt.restored, gPmSt.restoreErr, pinsNow, gPinOverflow, gPmSt.sealWaits, gPmSt.sealTimeouts,
+		gSuspendRc6, gSuspendD3Hot,
+		(unsigned long long)sleepRc6Ms, (gSleepDiag.wp1Before >> 9) & 0xfu, (gSleepDiag.wp1After >> 9) & 0xfu,
+		(unsigned long long)sleepMc6Ms, (gSleepDiag.mwp1Before >> 9) & 0xfu, (gSleepDiag.mwp1After >> 9) & 0xfu,
+		gSleepDiag.pmCapOff, gSleepDiag.pmc, (gSleepDiag.pmcsrBefore >> 3) & 1u,
+		gSleepDiag.pmcsrBefore, gSleepDiag.pmcsrSleep, gSleepDiag.pmcsrWake,
+		gLrcVramN, gLrcSysN, gLrcVram, gLrcVramFallbacks, gLrcSaved,
 		gLrcSaveFails);
 	if (head < 0 || (size_t)head >= len) return head;
 	out += head;
