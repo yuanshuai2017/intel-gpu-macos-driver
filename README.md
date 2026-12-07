@@ -1,10 +1,10 @@
-# intel-gpu-macos-driver (`lnl-130v` — Intel Lunar Lake / Arc 130V & 140V)
+# intel-gpu-macos-driver (`lnl-130v-typec-display` — Intel Lunar Lake / Arc 130V & 140V + Type-C External Display)
 
 **English** · [简体中文](README.zh-CN.md) · [Türkçe (Upstream)](README.tr.md)
 
 > [!IMPORTANT]
 > **Lunar Lake (`Xe2_LPG`) Fork of [`yusufklncc/intel-gpu-macos-driver`](https://github.com/yusufklncc/intel-gpu-macos-driver).**  
-> This branch (`lnl-130v`) brings **Intel Lunar Lake integrated GPUs (Arc 130V / Arc 140V, Core Ultra 200V)** to daily-usable **macOS 26 Tahoe** acceleration — including Metal desktop compositing, 2.8K 120 Hz OLED display & native backlight, hardware cursor, and full Media GT 20.00 hardware video decode/encode — while preserving 100% compatibility with upstream Battlemage (`BMG-G21` / `BMG-G31`, `tools/parity/devices.py` = `0 problem(s)`).
+> This branch (`lnl-130v-typec-display`, branched off `lnl-130v` @ `d2f86de`) adds **generic Lunar Lake Display 20.00 Type-C DP Alt Mode external display support (Pipe B + C20 PHY + PICA/FIA, dual 120 Hz zero-copy flips, HiDPI, Pipe B hardware cursor, hot-plug/unplug, and plugged-in cold boot)** on top of the daily-usable **macOS 26 Tahoe** Arc 130V/140V stack (Metal acceleration, 2.8K 120 Hz eDP OLED + backlight, Media GT 20.00 HW video decode/encode, S0 Deep Idle + Display DC9 + PCI D3hot, and `HybridPM`), while preserving 100% compatibility with upstream Battlemage (`BMG-G21` / `BMG-G31`, `tools/parity/devices.py` = `0 problem(s)`).
 
 ---
 
@@ -38,6 +38,18 @@
 - **Native macOS OLED/LCD Backlight (`x^2.2` Gamma Curve)**: eDP DPCD AUX brightness control with a pure-integer 65-entry `x^2.2` perceptual LUT (`debug.intelxefb_bl_gamma=1`, runtime A/B toggle) and redundant AUX write skipping (`2082` host tests passing).
 - **Display 20.00 Power Saving (`xe2lpd_dmc.bin v2.29` + DC6 + eDP PSR1 + Dynamic Idle VBLANK Masking)**: Embeds `xe2lpd_dmc.bin`, powers down unused UEFI-lit power wells (`PW_D/PW_C/PW_B/PW_2`, `CTL2: 0xfc0f -> 0x0c03`), and enables **DC6** (`debug.intelxefb_dc=2`) + **eDP PSR1 link-off** (`debug.intelxefb_psr=2`) + dynamic idle `PIPE_VBLANK` masking by default (`-intelxefb_nodmc` / `-intelxefb_nopsr` kill-switches); cuts static desktop package power from **`8.9–11.7 W`** down to **`4.0 W`** (`GT 0.0 W`, `54 °C`, 847 DC5/DC6 cycles over 1h soak, 0 errors).
 
+### 3b. Lunar Lake Type-C External Display (`-intelxefb_pipeb nmxheads=1`) — **New in `lnl-130v-typec-display`**
+- **Generic Display 20.00 (`Xe2_LPD`) Type-C DP Alt Mode Bring-Up (`IntelXeFB.kext` + `IntelXeLink` + `IntelXeDisplayPlan`)**:
+  - Full TCSS/IOM/FIA Type-C DP Alt Mode handshake (safe-mode DFLEXDPPMS / Pin Assignment D 2-lane DP + USB 3.1 on docks and Pin C/E 4-lane DP on direct Type-C→DP cables), **C20 PHY MsgBus PLL & VDR programming**, PICA hotplug IRQ (`PICAINTERRUPT_IIR` / `XELPDP_PORT_HOTPLUG_CTL`), `PW_2` + `PW_B` power-well management, and per-pipe Display 20.00 DDB / SAGV watermark planning (`318/318` host `plan_test` checks).
+  - Supports **seamless runtime refresh-rate switching** (e.g. `2560×1440 @ 60 Hz` HBR2×2 ↔ `120 Hz` HBR3×2) via `IOFBTimingRange` / `IOFBScalerInfo` / `pipeBSwitchTiming()`, plus **Apple Retina HiDPI scaled modes** (`1920×1080@2x` / `3840×2160 @ 120 Hz` verified on `G72 Max`).
+  - **Plugged-In Cold Boot & Hot-Plug/Unplug Verified**: Reclaims native built-in eDP transcoder geometry when UEFI GOP clones a smaller external display onto Pipe A (`adoptFirmwareMode()`), cleanly shuts down UEFI-lit Pipe B & stale firmware `PORT_CLOCK_CTL` PLLs before bring-up, and handles runtime hot-unplug / hot-replug without disrupting USB dock devices or the built-in OLED.
+- **Full Hardware-Accelerated Dual-Head Pipeline (`IntelXeFB.kext` + `IntelXe.kext` + `NMXAccel.kext` + `NVMTLDriver`)**:
+  - **Pipe B Hardware VBLANK IRQ & Zero-Copy Scan-Out Flips**: Dedicated Pipe B GGTT slots (`0xD0000000..0xDBFFFFFF`, 6 × 32 MB), `DE_PIPE_IIR(1)` hardware VBLANK delivery (`240/240` callbacks in 2.0 s = exact `120.00 Hz` on both heads), per-head `NMXAccel` scan-out tracking (`gNmxScan[16]`, `gNmxPresented[32]`), and 100% Phase 4 zero-readback engagement (`0` late/aborted/refused flips).
+  - **Pipe B Native 256×256 ARGB Hardware Cursor (`0xDC000000`)**: Dedicated 32-block cursor DDB + LNL sysmem DMA backing + HiDPI coordinate/bilinear scaling on `IntelXeFramebufferPipe`, eliminating full-screen GPU re-composites on mouse movement.
+  - **Multi-Head `surfvram` & Scaled HiDPI Fixes**:
+    - `IntelXe` `svFrameBytes()` now scans **all active `IntelXeFramebuffer` heads** (including `IntelXeFramebufferPipe`) and takes the minimum connected frame size with 50 ms hot-plug refresh, plus `NMXAccel` enforces strict `surfvram` / scan-out mutual exclusion — preventing smaller external monitor composites (e.g. `2560×1440` next to `2880×1800`) from entering `surfvram` and causing stuck-frame flips.
+    - `NVMTLDriver` expands `NVMTL_SCANOUT_SLOTS` (`6 -> 12`) with 60 s idle TTL and fixes `g_ws_surf` from 64-slot direct-mapped (`id % 64`) to a 128-slot write-tracked table so client window surfaces (`sid % 64 == 1, 8, ...`) can no longer evict WindowServer's `3840×2160` scaled HiDPI intermediates and trigger synchronous GPU flush stalls.
+
 ### 4. `NVMTLDriver` Unified-Memory, Anti-Flicker & UI Animation Optimizations
 - **Multi-Window Anti-Flicker (`nvmtl_isync_list`)**: Removes the 8-surface implicit IOSurface fence cap per command buffer (64 inline slots + dynamic overflow), fixing Electron/Chromium background flicker under `surfvram=2`.
 - **Launchpad & Dock Animation Smoothness**:
@@ -65,6 +77,7 @@
 | Shared IOSurface Tile4 + Flat-CCS (`4_TILED_LNL_CCS`) | **100% live Tile4 `T4C` coverage** (incl. sandboxed Electron/Edge/Safari); **+28%–43%** 6× 4K compositing BW (`57.9–62.0` vs `43.3–45.2 GB/s`), **0** pixel errors |
 | Video (`vtencq` HEVC VBR HW Encode + Decode) | **108.8 fps** (60/60 ok, 1200 MHz Media GT) |
 | Idle Power (DMC v2.29 + DC6 + PSR1 link-off) | **4.0 W** (`IA 0.4 W / GT 0.0 W`, **54 °C**; down from `8.9–11.7 W`) |
+| Dual-Display Type-C DP Alt Mode (`2880×1800@120Hz` + `G72 Max` `2560×1440@120Hz` / `1920×1080 HiDPI`) | **120.00 Hz HW VBLANK on both heads** (`240/240` in 2s), **100% Phase 4 zero-readback**, **HW cursor on both heads**, `0` late/aborted flips, hot-plug & plugged-in cold boot verified |
 | Stability (Extended Daily Use) | `CAT errors: 0` · `page faults: 0` · `bans: 0` · `TDR: 0` |
 
 ---
@@ -78,8 +91,9 @@
 2. **Required `config.plist` settings**:
    - `boot-args`:
      ```text
-     idlehalt=0 tlbto_us=0 -intelxe_allow_lnl amfi_get_out_of_my_way=0x1 -nmxkeepmetal nmxgamma=1 intelxefb_hidpi=1 intelxe_surfvram=2 intelxe_sys_flat_ccs=2
+     idlehalt=0 tlbto_us=0 -intelxe_allow_lnl amfi_get_out_of_my_way=0x1 -nmxkeepmetal nmxgamma=1 intelxefb_hidpi=1 intelxe_surfvram=2 intelxe_sys_flat_ccs=2 -intelxefb_pipeb nmxheads=1
      ```
+     *(Add `-intelxefb_pipeb nmxheads=1` to enable Type-C external display + dual-head Metal acceleration.)*
    - `csr-active-config`: `03080000` (Data) · `SecureBootModel`: `Disabled`
    - `Kernel -> Quirks`: `DisableIoMapper = true`, `ProvideCurrentCpuInfo = true`, `AppleXcpmCfgLock = true`
 3. **macOS System Extensions (`/Library/Extensions/` + AuxKC)** *(do NOT put in OpenCore EFI)*:
@@ -99,9 +113,9 @@
 
 ## Known Limitations on Lunar Lake
 
-- **Full S3 System Sleep / Wake**: Display sleep (`pmset displaysleepnow`) works 100%, including OLED backlight restore; full S3 sleep is deferred (Lunar Lake laptops default to S0ix Modern Standby, and `IntelXe::gpuResume()` still needs LNL GSC/HuC/1200 MHz reload + Flat-CCS suspend eviction).
+- **S0 Deep Idle Sleep / Wake with External Display**: Built-in eDP S0 Deep Idle + Display 20.00 DC9 + `GFX0` PCI D3hot (`~1.0 W`, `99.6%` S0i2.1) is verified; sleep/wake regression with a Type-C external monitor connected is pending validation.
 - **Safari GPU Acceleration & 4K HW Decode (Supported via Optional One-Command SSV Install)**: Because `com.apple.WebKit.GPU` blocks `file-map-executable` under `/Library/GPUBundles`, run `sudo ./safari-ssv/install-safari-ssv.sh --apply` to install the self-contained `NVMTLDriver.bundle` (with `@loader_path` decoder libs) into the system volume snapshot (re-run after macOS OTA updates). Edge/Chrome/Firefox/Electron work out of the box without SSV.
-- **External Type-C Displays**: External Type-C DP/HDMI (Xe2_LPD C10/C20 PHY + PICA/FIA full modeset) is not yet implemented.
+- **External Type-C HDMI Monitors Reporting `IOFBtv` (CTA-861)**: Some HDMI monitors connected through a Type-C dock advertise YCbCr/HDMI CTA-861 blocks that make macOS classify the display as a TV (`kDisplayModeTelevisionFlag`) and hide Retina HiDPI modes; overriding `IODisplayEDID` with a clean 128-byte RGB-only EDID (preserving native 60/120 Hz DTDs) + `scale-resolutions` unlocks full Apple Retina HiDPI.
 - **CLI `ffmpeg` First-Session VideoToolbox**: Because VideoToolbox copies its registry before loading Metal on the first call, pure CLI tools (`ffmpeg` / VideoProc probes) need a tiny `MTLCreateSystemDefaultDevice()` preload dylib via `DYLD_INSERT_LIBRARIES`. GUI apps (OBS, QuickTime, Edge, IINA) work automatically.
 
 ---

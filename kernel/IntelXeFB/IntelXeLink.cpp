@@ -144,9 +144,17 @@ constexpr uint32_t DSC_BASE(int p) { return 0x78000u + (uint32_t)p * 0x200u; }
 constexpr uint32_t PP_STATUS_0 = 0xC7200u, PP_CONTROL_0 = 0xC7204u, PP_ON_DELAYS_0 = 0xC7208u, PP_OFF_DELAYS_0 = 0xC720Cu;
 constexpr uint32_t PP_ON = BIT(31), PP_SEQ_MASK = 3u << 28, PP_CYCLE_DELAY_ACTIVE = BIT(27), PP_SEQ_STATE_MASK = 0xFu, PP_SEQ_STATE_ON_IDLE = 0x8u;
 constexpr uint32_t PANEL_POWER_ON = BIT(0), PANEL_POWER_RESET = BIT(1), EDP_BLC_ENABLE = BIT(2), EDP_FORCE_VDD = BIT(3);
-// Xe2_HPD (display 14.01) SRAM contexts; the index is subtracted (PHY_C20_A_TX_CNTX_CFG ...)
-constexpr uint16_t C20_A_TX = 0xCF5E, C20_B_TX = 0xCF5A, C20_A_CMN = 0xCE8E, C20_B_CMN = 0xCE89;
-constexpr uint16_t C20_A_MPLLA = 0xCE58, C20_B_MPLLA = 0xCE4D, C20_A_MPLLB = 0xCCC2, C20_B_MPLLB = 0xCCB6;
+// C20 SRAM contexts (intel_cx0_phy_regs.h); the index is subtracted (PHY_C20_A_TX_CNTX_CFG ...):
+//   Xe2_HPD (display 14.01, BMG): _XE2HPD_C20_* (0xCF5E ...)
+//   MTL / Xe2_LPD (display 14.00 / 20.00, LNL): _MTL_C20_* (0xCF2E ...)
+constexpr uint16_t XE2HPD_C20_A_TX = 0xCF5E, XE2HPD_C20_B_TX = 0xCF5A;
+constexpr uint16_t XE2HPD_C20_A_CMN = 0xCE8E, XE2HPD_C20_B_CMN = 0xCE89;
+constexpr uint16_t XE2HPD_C20_A_MPLLA = 0xCE58, XE2HPD_C20_B_MPLLA = 0xCE4D;
+constexpr uint16_t XE2HPD_C20_A_MPLLB = 0xCCC2, XE2HPD_C20_B_MPLLB = 0xCCB6;
+constexpr uint16_t MTL_C20_A_TX = 0xCF2E, MTL_C20_B_TX = 0xCF2A;
+constexpr uint16_t MTL_C20_A_CMN = 0xCDAA, MTL_C20_B_CMN = 0xCDA5;
+constexpr uint16_t MTL_C20_A_MPLLA = 0xCCF0, MTL_C20_B_MPLLA = 0xCCE5;
+constexpr uint16_t MTL_C20_A_MPLLB = 0xCB5A, MTL_C20_B_MPLLB = 0xCB4E;
 constexpr uint16_t C20_PHY_USE_MPLLB = 0x80;
 
 // transcoder (A..D = +0x1000), pipe (+0x1000), scaler (+0x800 per pipe, +0x100 per scaler)
@@ -585,7 +593,9 @@ int IntelXeLink::sramRead(uint16_t addr)   // intel_c20_sram_read (lane 0)
 void IntelXeLink::msgbusTimer()   // intel_cx0_program_msgbus_timer (intel_cx0_phy_transaction_begin)
 {
 	const int cp = cx0Port(o.port);
-	for (int lane = 0; lane < 2; lane++) rmw(MSGBUS_TIMER(cp, lane), TIMER_VAL_MASK, TIMER_VAL);
+	const int owned = o.ownedLaneMask ? o.ownedLaneMask : 3;
+	for (int lane = 0; lane < 2; lane++)
+		if (owned & (1 << lane)) rmw(MSGBUS_TIMER(cp, lane), TIMER_VAL_MASK, TIMER_VAL);
 }
 
 // intel_c10pll_readout_hw_state: 20-byte VDR PLL + CMN0 + TX0 on master lane 0
@@ -635,26 +645,34 @@ bool IntelXeLink::c20Readout(C20Pll *p)
 	int serdes = msgRead(0, C20_VDR_SERDES_RATE), width = msgRead(0, C20_VDR_CUSTOM_WIDTH);
 	if (serdes < 0 || width < 0) return false;
 	bool cntx = serdes & C20_CONTEXT_TOGGLE;
+	const uint16_t aTx    = fIsLnl ? MTL_C20_A_TX    : XE2HPD_C20_A_TX;
+	const uint16_t bTx    = fIsLnl ? MTL_C20_B_TX    : XE2HPD_C20_B_TX;
+	const uint16_t aCmn   = fIsLnl ? MTL_C20_A_CMN   : XE2HPD_C20_A_CMN;
+	const uint16_t bCmn   = fIsLnl ? MTL_C20_B_CMN   : XE2HPD_C20_B_CMN;
+	const uint16_t aMplla = fIsLnl ? MTL_C20_A_MPLLA : XE2HPD_C20_A_MPLLA;
+	const uint16_t bMplla = fIsLnl ? MTL_C20_B_MPLLA : XE2HPD_C20_B_MPLLA;
+	const uint16_t aMpllb = fIsLnl ? MTL_C20_A_MPLLB : XE2HPD_C20_A_MPLLB;
+	const uint16_t bMpllb = fIsLnl ? MTL_C20_B_MPLLB : XE2HPD_C20_B_MPLLB;
 	*p = {};
 	p->serdes = (uint8_t)(serdes & C20_SERDES_RATE_MASK);
 	p->width = (uint8_t)(width & 3);
 	for (int i = 0; i < 3; i++) {
-		int v = sramRead((uint16_t)((cntx ? C20_B_TX : C20_A_TX) - i));
+		int v = sramRead((uint16_t)((cntx ? bTx : aTx) - i));
 		if (v < 0) return false;
 		p->tx[i] = (uint16_t)v;
 	}
 	for (int i = 0; i < 4; i++) {
-		int v = sramRead((uint16_t)((cntx ? C20_B_CMN : C20_A_CMN) - i));
+		int v = sramRead((uint16_t)((cntx ? bCmn : aCmn) - i));
 		if (v < 0) return false;
 		p->cmn[i] = (uint16_t)v;
 	}
 	bool b = p->tx[0] & C20_PHY_USE_MPLLB;
 	for (int i = 0; i < (b ? 11 : 10); i++) {
-		int v = sramRead((uint16_t)(b ? (cntx ? C20_B_MPLLB : C20_A_MPLLB) - i : (cntx ? C20_B_MPLLA : C20_A_MPLLA) - i));
+		int v = sramRead((uint16_t)(b ? (cntx ? bMpllb : aMpllb) - i : (cntx ? bMplla : aMplla) - i));
 		if (v < 0) return false;
 		p->mpll[i] = (uint16_t)v;
 	}
-	llog("C20 context %c in use (VDR 0xD00 = 0x%02x)", cntx ? 'B' : 'A', serdes);
+	llog("C20 context %c in use (VDR 0xD00 = 0x%02x, %s SRAM)", cntx ? 'B' : 'A', serdes, fIsLnl ? "Xe2_LPD" : "Xe2_HPD");
 	return true;
 }
 
@@ -671,8 +689,10 @@ void IntelXeLink::logC20(const char *what, const C20Pll &p)
 // and its other eight reads would only fail too (about 75 ms per lane).
 void IntelXeLink::logPhyLevels()
 {
-	if (o.isC10) (void)msgRmw(3, C10_VDR_CONTROL1, 0, C10_VDR_CTRL_MSGBUS_ACCESS, true);
+	const int owned = o.ownedLaneMask ? o.ownedLaneMask : 3;
+	if (o.isC10) (void)msgRmw(owned, C10_VDR_CONTROL1, 0, C10_VDR_CTRL_MSGBUS_ACCESS, true);
 	for (int lane = 0; lane < 2; lane++) {
+		if (!(owned & (1 << lane))) continue;
 		if (msgRead(lane, CX0_VDR_OVRD) < 0) { llog("PHY lane %d: no answer on the message bus, levels not read", lane); continue; }
 		int v[9] = { msgRead(lane, CX0_VDROVRD_CTL + 0), msgRead(lane, CX0_VDROVRD_CTL + 1), msgRead(lane, CX0_VDROVRD_CTL + 2),
 		             msgRead(lane, CX0_VDROVRD_CTL + 0x10), msgRead(lane, CX0_VDROVRD_CTL + 0x11), msgRead(lane, CX0_VDROVRD_CTL + 0x12),
@@ -687,27 +707,31 @@ void IntelXeLink::logPhyLevels()
 void IntelXeLink::powerdownChange(int laneMask, uint8_t state)   // intel_cx0_powerdown_change_sequence
 {
 	const int cp = cx0Port(o.port);
-	uint32_t ctl2 = PORT_BUF_CTL2(cp), set = 0, upd = 0;
-	for (int ln = 0; ln < 2; ln++) if (laneMask & (1 << ln)) { set |= PD_NEW_STATE(ln, state); upd |= PD_UPDATE(ln); }
-	rmw(ctl2, PD_NEW_STATE(0, 0xF) | PD_NEW_STATE(1, 0xF), set);
+	uint32_t ctl2 = PORT_BUF_CTL2(cp), clrState = 0, set = 0, upd = 0;
+	for (int ln = 0; ln < 2; ln++) if (laneMask & (1 << ln)) { clrState |= PD_NEW_STATE(ln, 0xF); set |= PD_NEW_STATE(ln, state); upd |= PD_UPDATE(ln); }
+	rmw(ctl2, clrState, set);
 	for (int ln = 0; ln < 2; ln++)
 		if ((laneMask & (1 << ln)) && !waitBits(M2P_MSGBUS_CTL(cp, ln), M2P_PENDING, 0, 1000)) busReset(ln);
-	rmw(ctl2, PD_UPDATE(0) | PD_UPDATE(1), upd);
+	rmw(ctl2, upd, upd);
 	waitOrWarn("powerdown state change", ctl2, upd, 0, 2000);
 }
 
-void IntelXeLink::laneReset()   // intel_cx0_phy_lane_reset (both lanes owned: no DP-alt on dGPU)
+void IntelXeLink::laneReset()   // intel_cx0_phy_lane_reset (respects ownedLaneMask for DP Alt Mode Pin D)
 {
 	const int cp = cx0Port(o.port);
+	const int owned = o.ownedLaneMask ? o.ownedLaneMask : 3;
 	uint32_t ctl1 = PORT_BUF_CTL1(cp), ctl2 = PORT_BUF_CTL2(cp), clk = PORT_CLOCK_CTL(cp);
-	int ln = o.reversal ? 1 : 0;
-	uint32_t reset = PIPE_RESET(0) | PIPE_RESET(1), status = PHY_CUR_STATUS(0) | PHY_CUR_STATUS(1);
+	int ln = (owned == 3 && o.reversal) ? 1 : 0;
+	uint32_t reset = (owned == 3) ? (PIPE_RESET(0) | PIPE_RESET(1)) : PIPE_RESET(0);
+	uint32_t status = (owned == 3) ? (PHY_CUR_STATUS(0) | PHY_CUR_STATUS(1)) : PHY_CUR_STATUS(0);
+	uint32_t refReqMask = ((owned & 1) ? REFCLK_REQ(0) : 0u) | ((owned & 2) ? REFCLK_REQ(1) : 0u);
+	uint32_t refAckMask = ((owned & 1) ? REFCLK_ACK(0) : 0u) | ((owned & 2) ? REFCLK_ACK(1) : 0u);
 	waitOrWarn("PHY out of SOC reset", ctl1, PB_SOC_PHY_READY, PB_SOC_PHY_READY, 100);
 	rmw(ctl2, reset, reset);
 	waitOrWarn("PHY lane reset start", ctl2, status, status, 10);
-	rmw(clk, REFCLK_REQ(0) | REFCLK_REQ(1), REFCLK_REQ(ln));
-	waitOrWarn("PHY refclk request", clk, REFCLK_ACK(0) | REFCLK_ACK(1), REFCLK_ACK(ln), 10);
-	powerdownChange(3, P2_STATE_RESET);
+	rmw(clk, refReqMask, REFCLK_REQ(ln));
+	waitOrWarn("PHY refclk request", clk, refAckMask, REFCLK_ACK(ln), 10);
+	powerdownChange(owned, P2_STATE_RESET);
 	// intel_cx0_setup_powerdown
 	rmw(ctl2, POWER_STATE_READY_MASK, (uint32_t)P2_STATE_READY << 4);
 	rmw(PORT_BUF_CTL3(cp), POWER_STATE_ACTIVE_MASK | LANE_STAGGER_MASK, P0_STATE_ACTIVE);
@@ -715,34 +739,49 @@ void IntelXeLink::laneReset()   // intel_cx0_phy_lane_reset (both lanes owned: n
 	waitOrWarn("PHY lane reset end", ctl2, status, 0, 15000);
 }
 
-// intel_c20_pll_program: write the context not in use, then the VDR rate/width, then toggle the context bit
+// intel_c20_pll_program: write the context not in use, then the VDR rate/width on owned lanes, then toggle the context bit
 bool IntelXeLink::c20Program(const C20Pll &p)
 {
+	const int owned = o.ownedLaneMask ? o.ownedLaneMask : 3;
 	int serdes = msgRead(0, C20_VDR_SERDES_RATE);
 	if (serdes < 0) return false;
 	bool cntx = serdes & C20_CONTEXT_TOGGLE, ok = true;
-	llog("C20 program: context %c in use, writing %c", cntx ? 'B' : 'A', cntx ? 'A' : 'B');
-	for (int i = 0; i < 3; i++) ok &= sramWrite((uint16_t)((cntx ? C20_A_TX : C20_B_TX) - i), p.tx[i]);
-	for (int i = 0; i < 4; i++) ok &= sramWrite((uint16_t)((cntx ? C20_A_CMN : C20_B_CMN) - i), p.cmn[i]);
+	const uint16_t aTx    = fIsLnl ? MTL_C20_A_TX    : XE2HPD_C20_A_TX;
+	const uint16_t bTx    = fIsLnl ? MTL_C20_B_TX    : XE2HPD_C20_B_TX;
+	const uint16_t aCmn   = fIsLnl ? MTL_C20_A_CMN   : XE2HPD_C20_A_CMN;
+	const uint16_t bCmn   = fIsLnl ? MTL_C20_B_CMN   : XE2HPD_C20_B_CMN;
+	const uint16_t aMplla = fIsLnl ? MTL_C20_A_MPLLA : XE2HPD_C20_A_MPLLA;
+	const uint16_t bMplla = fIsLnl ? MTL_C20_B_MPLLA : XE2HPD_C20_B_MPLLA;
+	const uint16_t aMpllb = fIsLnl ? MTL_C20_A_MPLLB : XE2HPD_C20_A_MPLLB;
+	const uint16_t bMpllb = fIsLnl ? MTL_C20_B_MPLLB : XE2HPD_C20_B_MPLLB;
+	llog("C20 program (%s SRAM, owned=0x%x): context %c in use, writing %c", fIsLnl ? "Xe2_LPD" : "Xe2_HPD", owned,
+	     cntx ? 'B' : 'A', cntx ? 'A' : 'B');
+	for (int i = 0; i < 3; i++) ok &= sramWrite((uint16_t)((cntx ? aTx : bTx) - i), p.tx[i]);
+	for (int i = 0; i < 4; i++) ok &= sramWrite((uint16_t)((cntx ? aCmn : bCmn) - i), p.cmn[i]);
 	if (p.tx[0] & C20_PHY_USE_MPLLB)
-		for (int i = 0; i < 11; i++) ok &= sramWrite((uint16_t)((cntx ? C20_A_MPLLB : C20_B_MPLLB) - i), p.mpll[i]);
+		for (int i = 0; i < 11; i++) ok &= sramWrite((uint16_t)((cntx ? aMpllb : bMpllb) - i), p.mpll[i]);
 	else
-		for (int i = 0; i < 10; i++) ok &= sramWrite((uint16_t)((cntx ? C20_A_MPLLA : C20_B_MPLLA) - i), p.mpll[i]);
+		for (int i = 0; i < 10; i++) ok &= sramWrite((uint16_t)((cntx ? aMplla : bMplla) - i), p.mpll[i]);
 	// intel_c20_program_vdr_params (DP: no HDMI rate)
-	ok &= msgRmw(3, C20_VDR_CUSTOM_WIDTH, 0x3, p.width, true);
-	ok &= msgRmw(3, C20_VDR_SERDES_RATE, C20_SERDES_RATE_MASK, p.serdes, true);
-	ok &= msgRmw(3, C20_VDR_SERDES_RATE, C20_CONTEXT_TOGGLE, cntx ? 0 : C20_CONTEXT_TOGGLE, true);
+	ok &= msgRmw(owned, C20_VDR_CUSTOM_WIDTH, 0x3, p.width, true);
+	ok &= msgRmw(owned, C20_VDR_SERDES_RATE, C20_SERDES_RATE_MASK, p.serdes, true);
+	ok &= msgRmw(owned, C20_VDR_SERDES_RATE, C20_CONTEXT_TOGGLE, cntx ? 0 : C20_CONTEXT_TOGGLE, true);
 	return ok;
 }
 
 void IntelXeLink::programPhyLanes()   // intel_cx0_program_phy_lane
 {
-	if (o.isC10) (void)msgRmw(3, C10_VDR_CONTROL1, 0, C10_VDR_CTRL_MSGBUS_ACCESS, true);
+	const int owned = o.ownedLaneMask ? o.ownedLaneMask : 3;
+	if (o.isC10) (void)msgRmw(owned, C10_VDR_CONTROL1, 0, C10_VDR_CTRL_MSGBUS_ACCESS, true);
 	uint8_t disables = o.reversal ? (uint8_t)(0xF >> o.lanes) : (uint8_t)(0xF << o.lanes);
-	for (int i = 0; i < 4; i++)
-		msgRmw(i < 2 ? 1 : 2, CX0_TX_CONTROL(i % 2 + 1, 2), CONTROL2_DISABLE_SINGLE_TX,
+	if (o.isTcDpAlt && o.lanes == 1) disables = (uint8_t)((disables & ~0x3u) | 0x1u);
+	for (int i = 0; i < 4; i++) {
+		const int lm = i < 2 ? 1 : 2;
+		if (!(owned & lm)) continue;
+		msgRmw(lm, CX0_TX_CONTROL(i % 2 + 1, 2), CONTROL2_DISABLE_SINGLE_TX,
 		       (disables & (1 << i)) ? CONTROL2_DISABLE_SINGLE_TX : 0, true);
-	if (o.isC10) (void)msgRmw(3, C10_VDR_CONTROL1, 0, C10_VDR_CTRL_UPDATE_CFG, true);
+	}
+	if (o.isC10) (void)msgRmw(owned, C10_VDR_CONTROL1, 0, C10_VDR_CTRL_UPDATE_CFG, true);
 }
 
 // intel_cx0pll_enable. SSC: Linux enables it when intel_panel_use_ssc() and the sink allows downspread; this keeps the
@@ -750,8 +789,11 @@ void IntelXeLink::programPhyLanes()   // intel_cx0_program_phy_lane
 bool IntelXeLink::pllEnable(const C20Pll &p)
 {
 	const int cp = cx0Port(o.port);
+	const int owned = o.ownedLaneMask ? o.ownedLaneMask : 3;
 	uint32_t clk = PORT_CLOCK_CTL(cp);
-	int ln = o.reversal ? 1 : 0;   // the lane for maxPCLK
+	int ln = (owned == 3 && o.reversal) ? 1 : 0;   // the lane for maxPCLK
+	const uint32_t pllReqMask = ((owned & 1) ? PLL_REQ(0) : 0u) | ((owned & 2) ? PLL_REQ(1) : 0u);
+	const uint32_t pllAckMask = ((owned & 1) ? PLL_ACK(0) : 0u) | ((owned & 2) ? PLL_ACK(1) : 0u);
 	msgbusTimer();
 	// 1. intel_program_port_clock_ctl
 	rmw(PORT_BUF_CTL1(cp), PB_REVERSAL, o.reversal ? PB_REVERSAL : 0);
@@ -759,8 +801,8 @@ bool IntelXeLink::pllEnable(const C20Pll &p)
 	rmw(clk, LANE1_PHY_CLOCK_SELECT | FORWARD_CLOCK_UNGATE | DDI_CLOCK_SELECT_MASK | SSC_ENABLE_PLLA | SSC_ENABLE_PLLB, v);
 	// 2. intel_cx0_phy_lane_reset
 	laneReset();
-	// 3. powerdown to P2 ready (both lanes)
-	powerdownChange(3, P2_STATE_READY);
+	// 3. powerdown to P2 ready (owned lanes)
+	powerdownChange(owned, P2_STATE_READY);
 	// 5. intel_c20_pll_program
 	bool ok = c20Program(p);
 	if (!ok) llog("C20 PLL programming had message bus errors");
@@ -769,8 +811,8 @@ bool IntelXeLink::pllEnable(const C20Pll &p)
 	// 8. DDI_CLK_VALFREQ = port clock (kHz)
 	wr(DDI_CLK_VALFREQ(o.port), (uint32_t)o.clock);
 	// 9. PCLK PLL request on the maxPCLK lane, 10. its ACK (3.2 ms)
-	rmw(clk, PLL_REQ(0) | PLL_REQ(1), PLL_REQ(ln));
-	bool locked = waitOrWarn("PLL lock (PCLK PLL ack)", clk, PLL_ACK(0) | PLL_ACK(1), PLL_ACK(ln), 3200);
+	rmw(clk, pllReqMask, PLL_REQ(ln));
+	bool locked = waitOrWarn("PLL lock (PCLK PLL ack)", clk, pllAckMask, PLL_ACK(ln), 3200);
 	llog("PLL %s: PORT_CLOCK_CTL 0x%08x, PORT_BUF_CTL1 0x%08x CTL2 0x%08x CTL3 0x%08x", locked ? "locked" : "NOT locked",
 	     rd(clk), rd(PORT_BUF_CTL1(cp)), rd(PORT_BUF_CTL2(cp)), rd(PORT_BUF_CTL3(cp)));
 	return ok && locked;
@@ -801,16 +843,19 @@ bool IntelXeLink::pllEnableC10(const C10Pll &p)
 void IntelXeLink::pllDisable()   // intel_cx0pll_disable
 {
 	const int cp = cx0Port(o.port);
+	const int owned = o.ownedLaneMask ? o.ownedLaneMask : 3;
+	const uint32_t reqMask = ((owned & 1) ? (PLL_REQ(0) | REFCLK_REQ(0)) : 0u) | ((owned & 2) ? (PLL_REQ(1) | REFCLK_REQ(1)) : 0u);
+	const uint32_t ackMask = ((owned & 1) ? (PLL_ACK(0) | REFCLK_ACK(0)) : 0u) | ((owned & 2) ? (PLL_ACK(1) | REFCLK_ACK(1)) : 0u);
 	uint32_t clk = PORT_CLOCK_CTL(cp);
 	msgbusTimer();
 	// 1. lanes to the disable state: P2PG on C10 or BMG port A, P4PG otherwise (cx0_power_control_disable_val)
-	powerdownChange(3, (o.isC10 || o.port == 0) ? P2PG_STATE_DISABLE : P4PG_STATE_DISABLE);
-	// 3. drop the PLL and refclk requests
-	rmw(clk, PLL_REQ(0) | PLL_REQ(1) | REFCLK_REQ(0) | REFCLK_REQ(1), 0);
+	powerdownChange(owned, (o.isC10 || (!fIsLnl && o.port == 0)) ? P2PG_STATE_DISABLE : P4PG_STATE_DISABLE);
+	// 3. drop the PLL and refclk requests on owned lanes
+	rmw(clk, reqMask, 0);
 	// 4.
 	wr(DDI_CLK_VALFREQ(o.port), 0);
 	// 5. acks clear (20 us)
-	waitOrWarn("PLL unlock", clk, PLL_ACK(0) | PLL_ACK(1) | REFCLK_ACK(0) | REFCLK_ACK(1), 0, 20);
+	waitOrWarn("PLL unlock", clk, ackMask, 0, 20);
 	// 7. gate the clocks
 	rmw(clk, DDI_CLOCK_SELECT_MASK, 0);
 	rmw(clk, FORWARD_CLOCK_UNGATE, 0);
@@ -820,13 +865,14 @@ void IntelXeLink::pllDisable()   // intel_cx0pll_disable
 // intel_cx0_phy_set_signal_levels (C10: msgbus access + vboost/termctl + _mtl_c10_trans_dp14 + commit; C20: _mtl_c20_trans_dp14)
 void IntelXeLink::setSignalLevels()
 {
+	const int owned = o.ownedLaneMask ? o.ownedLaneMask : 3;
 	msgbusTimer();
 	if (o.isC10) {
 		const uint8_t vboost = (!o.isEdp && (o.clock == 540000 || o.clock == 810000)) ? 5 : 4;
 		const uint8_t term   = (!o.isEdp && (o.clock == 540000 || o.clock == 810000)) ? 5 : 2;
-		msgRmw(3, C10_VDR_CONTROL1, 0, C10_VDR_CTRL_MSGBUS_ACCESS, true);
-		msgRmw(3, C10_VDR_CMN(3), 0xE0, (uint8_t)(vboost << 5), false);
-		msgRmw(3, C10_VDR_TX(1), 0xE0, (uint8_t)(term << 5), true);
+		msgRmw(owned, C10_VDR_CONTROL1, 0, C10_VDR_CTRL_MSGBUS_ACCESS, true);
+		msgRmw(owned, C10_VDR_CMN(3), 0xE0, (uint8_t)(vboost << 5), false);
+		msgRmw(owned, C10_VDR_TX(1), 0xE0, (uint8_t)(term << 5), true);
 	}
 	const SnpsTrans *tbl = o.isC10 ? kC10Dp14 : kC20Dp14;
 	for (int ln = 0; ln < o.lanes; ln++) {
@@ -836,13 +882,14 @@ void IntelXeLink::setSignalLevels()
 		if (level == 10) { llog("unsupported vswing/pre-emphasis 0x%02x on lane %d", sig, ln); level = 0; }   // translate_signal_level
 		const SnpsTrans &e = tbl[level];
 		int lane = ln / 2, tx = ln % 2;
+		if (!(owned & (1 << lane))) continue;
 		uint16_t base = (uint16_t)(CX0_VDROVRD_CTL + ((lane ^ tx) << 4));
 		msgRmw(1 << lane, base + 0, 0x3F, e.pre, true);
 		msgRmw(1 << lane, base + 1, 0x3F, e.vswing, true);
 		msgRmw(1 << lane, base + 2, 0x3F, e.post, true);
 	}
-	msgRmw(3, CX0_VDR_OVRD, 0, 0x05, true);   // PHY_C10_VDR_OVRD_TX1 | _TX2
-	if (o.isC10) msgRmw(3, C10_VDR_CONTROL1, 0, C10_VDR_CTRL_UPDATE_CFG, true);
+	msgRmw(owned, CX0_VDR_OVRD, 0, 0x05, true);   // PHY_C10_VDR_OVRD_TX1 | _TX2
+	if (o.isC10) msgRmw(owned, C10_VDR_CONTROL1, 0, C10_VDR_CTRL_UPDATE_CFG, true);
 }
 
 // ---- DDI, transcoder, pipe ---------------------------------------------------------------------------------------
@@ -1737,17 +1784,24 @@ bool IntelXeLink::setupNew(const NewOutput &n)
 	o.port = n.port;
 	o.lanes = n.lanes;
 	o.clock = n.clock;
+	o.ownedLaneMask = n.ownedLaneMask ? n.ownedLaneMask : 0x3u;
+	o.isTcDpAlt = n.isTcDpAlt;
+	o.isC10 = false;   // TC1..TC4 are C20 PHYs on both BMG and LNL
+	o.isEdp = false;
 	if (n.pipe < 1 || n.pipe > 3) { llog("new output: pipe %d is not a second pipe", n.pipe); return false; }
-	if (o.port != 0 && (o.port < PORT_TC1 || o.port > PORT_TC1 + 3)) { llog("new output: port %d is not on BMG (A, TC1-TC4)", o.port); return false; }
+	if (o.port != 0 && (o.port < PORT_TC1 || o.port > PORT_TC1 + 3)) { llog("new output: port %d is not supported (A, TC1-TC4)", o.port); return false; }
 	if (o.lanes != 1 && o.lanes != 2 && o.lanes != 4) { llog("new output: lane count %d", o.lanes); return false; }
 	if (!rateFor(o.clock)) { llog("new output: %d kHz is not an 8b/10b rate this file has a C20 table for", o.clock); return false; }
 	o.phy = o.port >= PORT_TC1 ? 5 + o.port - PORT_TC1 : o.port;   // intel_port_to_phy, display 13+
-	const uint32_t aux = o.port == 0 ? 0x64010 : 0x16F210 + (uint32_t)(o.port - PORT_TC1) * 0x200;
+	const uint32_t aux = o.port == 0 ? (fIsLnl ? 0x16FA10u : 0x64010u) : 0x16F210u + (uint32_t)(o.port - PORT_TC1) * 0x200u;
 	if (aux != fAuxFb) { llog("new output: port %d uses AUX 0x%x, the caller talks to 0x%x", o.port, aux, fAuxFb); return false; }
-	const uint32_t buf = rd(DDI_BUF_CTL(o.port)), pb1 = rd(PORT_BUF_CTL1(o.port));
-	o.reversal = (buf & BUF_REVERSAL) || (pb1 & PB_REVERSAL);
+	const uint32_t buf = rd(DDI_BUF_CTL(o.port)), pb1 = rd(PORT_BUF_CTL1(cx0Port(o.port)));
+	// DP Alt Mode crossbar handles plug orientation; lane_reversal is never set for DP Alt Mode (intel_tc.c)
+	o.reversal = o.isTcDpAlt ? false : ((buf & BUF_REVERSAL) || (pb1 & PB_REVERSAL));
 	o.ssc = n.ssc;
 	takeSnapshot();
+	fDsc = DscState();   // second pipe runs uncompressed 24 bpp (no DSC)
+	fPps = PpsState();
 	fSnap[S_FUNC_CTL].val = n.funcBpcSync;
 	fSnap[S_HTOTAL].val = n.htotal; fSnap[S_HBLANK].val = n.hblank; fSnap[S_HSYNC].val = n.hsync;
 	fSnap[S_VTOTAL].val = n.vtotal; fSnap[S_VBLANK].val = n.vblank; fSnap[S_VSYNC].val = n.vsync;
@@ -1761,8 +1815,9 @@ bool IntelXeLink::setupNew(const NewOutput &n)
 	fSnap[S_MSA_MISC].val = n.msaMisc;
 	fSnap[S_PLANE_CTL].val = n.planeCtl; fSnap[S_PLANE_SURF].val = n.planeSurf;
 	fSnap[S_PS0_CTRL].val = 0; fSnap[S_PS1_CTRL].val = 0;          // no pipe or plane scaler
-	llog("new output: pipe/transcoder %c, port %d (%s%d), PHY %c, x%d at %d kHz, lane reversal %d, SSC %d, AUX 0x%x", 'A' + o.pipe,
-	     o.port, o.port ? "TC" : "A", o.port ? o.port - PORT_TC1 + 1 : 0, 'A' + o.phy, o.lanes, o.clock, o.reversal, o.ssc, aux);
+	llog("new output (%s): pipe/transcoder %c, port %d (%s%d), PHY %c, x%d at %d kHz, ownedLanes 0x%x, dpAlt %d, rev %d, SSC %d, AUX 0x%x",
+	     fIsLnl ? "Xe2_LPD" : "Xe2_HPD", 'A' + o.pipe, o.port, o.port ? "TC" : "A", o.port ? o.port - PORT_TC1 + 1 : 0,
+	     'A' + o.phy, o.lanes, o.clock, o.ownedLaneMask, o.isTcDpAlt, o.reversal, o.ssc, aux);
 	return true;
 }
 
@@ -1773,6 +1828,11 @@ void IntelXeLink::newPlaneNoarm(const NewOutput &n, bool clear)
 {
 	const int p = o.pipe;
 	if (!clear) {
+		if (fIsLnl) {
+			wr(TR(p, 0x7002Cu), 0);           // PIPE_MISC2: no DSC/underrun bits
+			wr(DSC_BASE(p) + 0x00u, 0);       // PIPE_DSS_CTL1: DSC off
+			wr(DSC_BASE(p) + 0x04u, 0);       // PIPE_DSS_CTL2: DSC off
+		}
 		wr(TR(p, 0x70188), n.planeStride);   // PLANE_STRIDE
 		wr(TR(p, 0x7018C), 0);               // PLANE_POS
 		wr(TR(p, 0x70190), n.planeSize);     // PLANE_SIZE
@@ -1781,7 +1841,7 @@ void IntelXeLink::newPlaneNoarm(const NewOutput &n, bool clear)
 		wr(TR(p, 0x701C8), 0);               // PLANE_CUS_CTL
 		wr(TR(p, 0x701CC), n.planeColorCtl); // PLANE_COLOR_CTL
 	}
-	for (int l = 0; l < 8; l++) wr(TR(p, 0x70240) + (uint32_t)l * 4, clear ? 0 : n.planeWm[l]);   // PLANE_WM_1 level l
+	for (int l = 0; l < 8; l++) wr(TR(p, 0x70240) + (uint32_t)l * 4, clear ? 0 : n.planeWm[l]);   // PLANE_WM_1 level l (6-7 = SAGV on LNL)
 	wr(TR(p, 0x70268), clear ? 0 : n.planeWmTrans);                                            // PLANE_WM_TRANS_1
 	wr(TR(p, 0x7027C), clear ? 0 : n.planeBufCfg);                                             // PLANE_BUF_CFG_1
 	for (int l = 0; l < 8; l++) wr(TR(p, 0x70140) + (uint32_t)l * 4, 0);                       // CUR_WM level l
@@ -1790,12 +1850,31 @@ void IntelXeLink::newPlaneNoarm(const NewOutput &n, bool clear)
 }
 
 // hsw_crtc_enable for a pipe on an unused output, after the caller powered the pipe and its DBUF slices: the checks of
-// precheck() that apply (DC off, sink caps, no LTTPR, nothing on this pipe or port), then modeset()'s enable half with
-// the computed values, then verify().
+// precheck() that apply (DC off, sink caps, LTTPR transparent mode, nothing on this pipe or port), then modeset()'s
+// enable half with the computed values, then verify().
 int IntelXeLink::enableNew(const NewOutput &n)
 {
 	const Rate *r = rateFor(o.clock);
 	if (snap(S_DC_STATE) & 0x3) { llog("DC_STATE_EN 0x%08x: DC5/DC6 allowed, the PHY message bus needs DC off", snap(S_DC_STATE)); return R_DC_ON; }
+	// Cold boot with an external Type-C monitor attached: UEFI GOP may have lit this port and left its C20 PLL
+	// requested in PORT_CLOCK_CTL (in TCSS/PICA) even after the pipe transcoder and DDI buffer were shut off.
+	// Tear down that stale idle PLL cleanly before programming the new output.
+	{
+		const uint32_t tcNow = rd(reg(S_TRANSCONF));
+		const uint32_t ddiNow = rd(reg(S_DDI_BUF_CTL));
+		const uint32_t clkNow = rd(reg(S_CLOCK_CTL));
+		if (fIsLnl && !(tcNow & (EN | TRANSCONF_STATE)) && !(ddiNow & EN) && (clkNow & (PLL_REQ(0) | PLL_REQ(1)))) {
+			llog("new output: tearing down stale firmware PLL on idle port %d (PORT_CLOCK_CTL 0x%08x, DDI_BUF_CTL 0x%08x, TRANS_CLK_SEL 0x%08x)",
+			     o.port, clkNow, ddiNow, rd(reg(S_TRANS_CLK_SEL)));
+			if (ddiNow & XE2LPD_D2D_EN) disableD2d();
+			wr(reg(S_DP2_CTL), 0);
+			wr(reg(S_TRANS_CLK_SEL), 0);
+			rmw(reg(S_BUF_CTL1), PB_IO_SELECT_TBT, 0);
+			pllDisable();
+			fSnap[S_CLOCK_CTL].val = rd(reg(S_CLOCK_CTL));
+			fSnap[S_DDI_BUF_CTL].val = rd(reg(S_DDI_BUF_CTL));
+		}
+	}
 	if ((rd(reg(S_TRANSCONF)) & (EN | TRANSCONF_STATE)) || (snap(S_DDI_BUF_CTL) & EN) || (snap(S_CLOCK_CTL) & (PLL_REQ(0) | PLL_REQ(1)))) {
 		llog("new output: pipe %c or port %d is in use (TRANSCONF 0x%08x, DDI_BUF_CTL 0x%08x, PORT_CLOCK_CTL 0x%08x)", 'A' + o.pipe,
 		     o.port, rd(reg(S_TRANSCONF)), snap(S_DDI_BUF_CTL), snap(S_CLOCK_CTL));
@@ -1805,7 +1884,17 @@ int IntelXeLink::enableNew(const NewOutput &n)
 	logDpcd(0x000, 16);
 	logDpcd(0x200, 8);
 	const int lttpr = lttprCount();
-	if (lttpr) { llog("LTTPR count %d: non-transparent LTTPR training is not implemented", lttpr); return R_UNSUPPORTED; }
+	if (lttpr) {
+		if (fIsLnl && lttpr > 0) {
+			// USB4/Type-C onboard retimer (LTTPR): switch to transparent mode (DPCD 0xF0003 = 0x55, intel_dp_set_lttpr_transparent_mode)
+			logDpcd(0xF0000, 8);
+			const bool trOk = dpcdWrite1(0xF0003, 0x55);
+			llog("LTTPR count %d on Type-C: set transparent mode (DPCD 0xF0003=0x55) -> %s", lttpr, trOk ? "ok" : "failed (continuing)");
+		} else {
+			llog("LTTPR count %d: non-transparent LTTPR training is not implemented", lttpr);
+			return R_UNSUPPORTED;
+		}
+	}
 	const uint8_t maxRate = o.dpcd[1], maxLanes = o.dpcd[2] & 0x1F;
 	if ((int)maxRate * 27000 < o.clock || maxLanes < o.lanes) { llog("sink caps 0x%02x x%u below %d kHz x%d", maxRate, maxLanes, o.clock, o.lanes); return R_UNSUPPORTED; }
 	llog("enable: %d kHz x%d, C20 context from the Linux table", o.clock, o.lanes);

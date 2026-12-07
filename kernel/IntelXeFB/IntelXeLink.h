@@ -38,6 +38,8 @@ public:
 		bool tps3 = false, tps4 = false, postLtAdj = false;
 		bool isC10 = false;     // C10 PHY (LNL Port A/B) vs C20 PHY (BMG / TC1..4)
 		bool isEdp = false;     // eDP panel on LNL Port A (PPS0 + optional eDP 1.4 rate-set)
+		bool isTcDpAlt = false; // Type-C DP Alt Mode (LNL TC1..TC4): TCSS mux handles orientation
+		uint8_t ownedLaneMask = 0x3; // CX0 PHY lanes owned by display: 0x3 (Pin C/E, 4-lane) or 0x1 (Pin D, 2-lane+USB3)
 		bool useEdpRateSet = false; // eDP 1.4+ DPCD 0x0115 link rate index instead of 0x0100
 		uint8_t edpRateIdx = 0;
 		uint8_t dpcd[16] = {};  // receiver caps 0x000-0x00F (extended caps 0x2200 if present)
@@ -69,6 +71,8 @@ public:
 	struct NewOutput {
 		int port, pipe, lanes, clock;     // enum port, pipe = transcoder, lanes 1/2/4, port clock kHz (8b/10b)
 		bool ssc;                          // SSC_ENABLE_PLLB (intel_cx0pll_update_ssc: VBT SSC and sink downspread)
+		uint8_t ownedLaneMask;             // 0 or 0x3 = both PHY lanes; 0x1 = lane 0 only (DP Alt Pin D: 2-lane DP + USB3)
+		bool isTcDpAlt;                    // true for LNL Type-C DP Alt Mode (never uses VBT lane reversal)
 		uint32_t funcBpcSync;              // TRANS_DDI_FUNC_CTL BPC 22:20 | PVSYNC 17 | PHSYNC 16
 		uint32_t htotal, hblank, hsync, vtotal, vblank, vsync, vsyncshift, scl, mult;
 		uint32_t dataM, dataN, linkM, linkN, pipesrc, pipeMisc, pipeChickenSet, transconf, linetime, msaMisc;

@@ -1223,15 +1223,35 @@ static BOOL nvmtl_surface_pending_write(NVMTLCommandBuffer *cb, NVMTLTexture *t)
 // for the CPU).
 // Kept per IOSurface, not per texture: WindowServer writes a surface through one MTLTexture and samples it through
 // another. A small table; a collision only costs a surface its trust (it waits, as before).
-enum { kWsSurfSlots = 64 };
+enum { kWsSurfSlots = 128 };
 // per surface: GPU reads and writes counted in 500 ms windows (the last full window and the current one), and the
-// accelerator resource made for it (kres, below)
-static struct { uint32_t id; uint32_t reads, writes, prevReads, prevWrites; uint64_t t0, lastWrite; CFTypeRef kres; } g_ws_surf[kWsSurfSlots];
+// accelerator resource made for it (kres, below). Track only surfaces WindowServer writes (nvmtl_ws_sampled never
+// allocates or evicts slots), so client app window surfaces (sid % 64 == 1, 8, ...) cannot evict scaled HiDPI
+// composite intermediates and force synchronous flush stalls.
+static struct { uint32_t id; uint32_t reads, writes, prevReads, prevWrites; uint64_t t0, lastWrite; CFTypeRef kres; BOOL promoted; } g_ws_surf[kWsSurfSlots];
 static os_unfair_lock g_ws_surf_lk = OS_UNFAIR_LOCK_INIT;
 #define NVMTL_WS_WINDOW (500 * NSEC_PER_MSEC)
-static __typeof__(g_ws_surf[0]) *nvmtl_ws_slot(uint32_t id, uint64_t now, CFTypeRef *drop) {   // g_ws_surf_lk held
-    __typeof__(g_ws_surf[0]) *e = &g_ws_surf[id % kWsSurfSlots];
-    if (e->id != id) { if (e->kres && drop) *drop = e->kres; memset(e, 0, sizeof *e); e->id = id; e->t0 = now; }
+#define NVMTL_WS_KRES_IDLE (60 * NSEC_PER_SEC)
+static __typeof__(g_ws_surf[0]) *nvmtl_ws_find_locked(uint32_t id) {
+    for (unsigned i = 0; i < kWsSurfSlots; i++) if (g_ws_surf[i].id == id) return &g_ws_surf[i];
+    return NULL;
+}
+static __typeof__(g_ws_surf[0]) *nvmtl_ws_slot(uint32_t id, uint64_t now, BOOL alloc, CFTypeRef *drop) {   // g_ws_surf_lk held
+    __typeof__(g_ws_surf[0]) *e = nvmtl_ws_find_locked(id);
+    if (!e) {
+        if (!alloc) return NULL;
+        for (unsigned i = 0; i < kWsSurfSlots; i++) if (!g_ws_surf[i].id) { e = &g_ws_surf[i]; break; }
+        if (!e) {
+            // Evict the oldest unpromoted entry first; only evict a promoted/kres entry if all 128 slots are full.
+            for (unsigned i = 0; i < kWsSurfSlots; i++)
+                if (!g_ws_surf[i].kres && (!e || g_ws_surf[i].lastWrite < e->lastWrite)) e = &g_ws_surf[i];
+            if (!e) for (unsigned i = 0; i < kWsSurfSlots; i++)
+                if (!e || g_ws_surf[i].lastWrite < e->lastWrite) e = &g_ws_surf[i];
+        }
+        if (e->kres && drop) *drop = e->kres;
+        memset(e, 0, sizeof *e);
+        e->id = id; e->t0 = now; e->lastWrite = now;
+    }
     if (now - e->t0 >= NVMTL_WS_WINDOW) {
         const BOOL stale = now - e->t0 >= 2 * NVMTL_WS_WINDOW;   // a whole window without use: nothing carries over
         e->prevReads = stale ? 0 : e->reads; e->prevWrites = stale ? 0 : e->writes;
@@ -1244,38 +1264,45 @@ static inline void nvmtl_ws_sampled(__unsafe_unretained NVMTLTexture *t) {
     __unsafe_unretained NVMTLTexture *r = t->_parent ? t->_parent : t;
     if (!r->_surf) return;
     const uint32_t id = (uint32_t)IOSurfaceGetID(r->_surf);
-    CFTypeRef drop = NULL;
     os_unfair_lock_lock(&g_ws_surf_lk);
-    __typeof__(g_ws_surf[0]) *e = nvmtl_ws_slot(id, clock_gettime_nsec_np(CLOCK_UPTIME_RAW), &drop);
-    e->reads++;
+    __typeof__(g_ws_surf[0]) *e = nvmtl_ws_slot(id, clock_gettime_nsec_np(CLOCK_UPTIME_RAW), NO, NULL);
+    if (e) e->reads++;
     os_unfair_lock_unlock(&g_ws_surf_lk);
-    if (drop) CFRelease(drop);
 }
 // A write of surface id (counted); whether the GPU writes and samples it at display rate: at least `n` of each within
-// one 500 ms window (this one or the last)
+// one 500 ms window (this one or the last), or already promoted with an active accelerator resource within 60 s.
 static BOOL nvmtl_ws_written_streaming(uint32_t id, uint32_t n) {
     CFTypeRef drop = NULL;
     const uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
     os_unfair_lock_lock(&g_ws_surf_lk);
-    __typeof__(g_ws_surf[0]) *e = nvmtl_ws_slot(id, now, &drop);
+    __typeof__(g_ws_surf[0]) *e = nvmtl_ws_slot(id, now, YES, &drop);
+    const BOOL kept = e->promoted && e->kres && now - e->lastWrite <= NVMTL_WS_KRES_IDLE;
     e->writes++; e->lastWrite = now;
-    const BOOL ok = (e->reads >= n && e->writes >= n) || (e->prevReads >= n && e->prevWrites >= n);
+    const BOOL fresh = (e->reads >= n && e->writes >= n) || (e->prevReads >= n && e->prevWrites >= n);
+    if (fresh) e->promoted = YES;
+    const BOOL ok = fresh || kept;
     os_unfair_lock_unlock(&g_ws_surf_lk);
     if (drop) CFRelease(drop);
     return ok;
 }
 // The same test without counting a write, and whether its accelerator resource exists (nvmtl_scanout_get)
 static BOOL nvmtl_ws_is_streaming_with_resource(uint32_t id, uint32_t n) {
+    const uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    BOOL ok = NO;
     os_unfair_lock_lock(&g_ws_surf_lk);
-    const __typeof__(g_ws_surf[0]) e = g_ws_surf[id % kWsSurfSlots];
+    const __typeof__(g_ws_surf[0]) *e = nvmtl_ws_find_locked(id);
+    if (e && e->kres) {
+        ok = (e->promoted && now - e->lastWrite <= NVMTL_WS_KRES_IDLE) ||
+             (e->reads >= n && e->writes >= n) || (e->prevReads >= n && e->prevWrites >= n);
+    }
     os_unfair_lock_unlock(&g_ws_surf_lk);
-    return e.id == id && e.kres && ((e.reads >= n && e.writes >= n) || (e.prevReads >= n && e.prevWrites >= n));
+    return ok;
 }
 // The accelerator resource of t's surface, made once (Metal's own MTLIOAccelTexture, as Apple's drivers make one for
 // every IOSurface texture). With it a CPU lock of the surface - a screenshot of a scaled mode reads the composite itself -
 // reaches NVResource::pageoff, which waits for the pending mark this plugin keeps on the surface while the GPU writes it
 // (NMXSurfaceWaitAll), so the flush need not wait. Without one (it could not be made) the flush keeps waiting. The
-// resource holds the surface, so one not written for 2 s is released.
+// resource holds the surface, so one not written for 60 s is released.
 static BOOL nvmtl_ws_kernel_resource(__unsafe_unretained NVMTLTexture *t) {
     __unsafe_unretained NVMTLTexture *r = t->_parent ? t->_parent : t;
     if (!r->_surf) return NO;
@@ -1283,10 +1310,13 @@ static BOOL nvmtl_ws_kernel_resource(__unsafe_unretained NVMTLTexture *t) {
     const uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
     CFTypeRef idle[kWsSurfSlots]; unsigned nIdle = 0; BOOL have;
     os_unfair_lock_lock(&g_ws_surf_lk);
-    have = g_ws_surf[sid % kWsSurfSlots].id == sid && g_ws_surf[sid % kWsSurfSlots].kres;
+    __typeof__(g_ws_surf[0]) *cur = nvmtl_ws_find_locked(sid);
+    have = cur && cur->kres;
     if (!have)   // a new one is about to be made: let the idle ones go
         for (unsigned k = 0; k < kWsSurfSlots; k++)
-            if (g_ws_surf[k].kres && g_ws_surf[k].id != sid && now - g_ws_surf[k].lastWrite > 2 * NSEC_PER_SEC) { idle[nIdle++] = g_ws_surf[k].kres; g_ws_surf[k].kres = NULL; }
+            if (g_ws_surf[k].kres && g_ws_surf[k].id != sid && now - g_ws_surf[k].lastWrite > NVMTL_WS_KRES_IDLE) {
+                idle[nIdle++] = g_ws_surf[k].kres; g_ws_surf[k].kres = NULL; g_ws_surf[k].promoted = NO;
+            }
     os_unfair_lock_unlock(&g_ws_surf_lk);
     for (unsigned k = 0; k < nIdle; k++) CFRelease(idle[k]);
     if (have) return YES;
@@ -1305,7 +1335,7 @@ static BOOL nvmtl_ws_kernel_resource(__unsafe_unretained NVMTLTexture *t) {
     if (!k) return NO;
     CFTypeRef keep = CFBridgingRetain(k), drop = NULL;
     os_unfair_lock_lock(&g_ws_surf_lk);
-    __typeof__(g_ws_surf[0]) *e = nvmtl_ws_slot(sid, now, &drop);
+    __typeof__(g_ws_surf[0]) *e = nvmtl_ws_slot(sid, now, YES, &drop);
     if (e->kres) { if (!drop) drop = keep; else CFRelease(keep); } else e->kres = keep;
     os_unfair_lock_unlock(&g_ws_surf_lk);
     if (drop) CFRelease(drop);
@@ -1760,7 +1790,7 @@ static bool nvmtl_surfout_direct(void) {
 // IOSurface, so the ID cannot be reused while bound; one idle for 10 s is unbound unless the plane still shows it (the
 // kernel answers busy and it stays). NVMTL_SCANOUT=0: never bound. Only the plugin's GPU writes reach the buffer: a CPU
 // write to a bound surface would not be on the panel until its next GPU write (none on WindowServer's composites seen).
-#define NVMTL_SCANOUT_SLOTS 6
+#define NVMTL_SCANOUT_SLOTS 12
 // The buffer is counted: a copy folded into a part (nvmtl_fold_surface_out) holds it until the part has finished on the GPU,
 // so an entry dropped meanwhile (another size, no longer shown, idle) frees it only after that copy. refs: g_scanout_mx.
 typedef struct { nvk_buffer buf; unsigned refs; } nvmtl_scanbuf;
@@ -1815,7 +1845,9 @@ static nvmtl_scanout *nvmtl_scanout_get(NVMTLTexture *r) {
     for (int i = 0; i < NVMTL_SCANOUT_SLOTS; i++) {
         nvmtl_scanout *x = &g_scanout[i];
         if (x->sid == sid) e = x;
-        else if (x->state == 1 && now - x->used > 10 * NSEC_PER_SEC) (void)nvmtl_scanout_drop(x);
+        else if (x->state == 1 && now - x->used > 60 * NSEC_PER_SEC) {
+            if (!nvmtl_scanout_drop(x)) x->used = now;   // still shown on display: do not retry every frame
+        }
     }
     if (e && e->state == 1 && e->surf == r->_surf && e->w == w && e->h == h) {
         // a readback binding stays while the surface is not presented (op 0 answers 2) and still streams; presented now
@@ -1823,7 +1855,7 @@ static nvmtl_scanout *nvmtl_scanout_get(NVMTLTexture *r) {
         const int recheck = now - e->checked >= NSEC_PER_SEC;
         const int st0 = recheck ? nvmtl_vk_scanout_op(0, sid, 0, e->readback ? (size_t)((w * 4 + 63) & ~63u) * h : bytes, w, h,
                                                       e->readback ? ((w * 4 + 63) & ~63u) : pitch, NULL) : 0;
-        if (!recheck || (e->readback ? st0 == 2 && nvmtl_ws_is_streaming_with_resource(sid, 20) : !st0)) {
+        if (!recheck || (e->readback ? st0 == 2 && nvmtl_ws_is_streaming_with_resource(sid, 8) : !st0)) {
             if (recheck) e->checked = now;
             e->used = now;
             return e;
@@ -1841,7 +1873,7 @@ static nvmtl_scanout *nvmtl_scanout_get(NVMTLTexture *r) {
     }
     if (!e) { pthread_mutex_unlock(&g_scanout_mx); return NULL; }
     // not presented, but a composite the GPU streams and that has an accelerator resource: a readback binding (op 3)
-    const int readback = ask == 2 && srow >= w * 4 && !(srow & 3) && nvmtl_ws_is_streaming_with_resource(sid, 20);
+    const int readback = ask == 2 && srow >= w * 4 && !(srow & 3) && nvmtl_ws_is_streaming_with_resource(sid, 8);
     if (readback) { pitch = srow; bytes = (size_t)pitch * h; }
     e->sid = sid; e->w = w; e->h = h; e->pitch = pitch; e->state = -1; e->tried = now; e->readback = readback;
     if (ask && !readback) { pthread_mutex_unlock(&g_scanout_mx); return NULL; }   // not presented yet, another size, flips off: asked again later

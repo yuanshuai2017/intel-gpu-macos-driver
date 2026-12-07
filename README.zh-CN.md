@@ -1,9 +1,9 @@
-# intel-gpu-macos-driver（`lnl-130v` — Intel Lunar Lake / Arc 130V & 140V 核显驱动）
+# intel-gpu-macos-driver（`lnl-130v-typec-display` — Intel Lunar Lake / Arc 130V & 140V 核显 + Type-C 外接显示）
 
 [English](README.md) · **简体中文** · [Türkçe (上游)](README.tr.md)
 
 > [!IMPORTANT]
-> 本分支（`lnl-130v`）基于上游 [`yusufklncc/intel-gpu-macos-driver`](https://github.com/yusufklncc/intel-gpu-macos-driver)（Battlemage 独显驱动 `0.1.7`）二次开发，专门针对 **Intel Lunar Lake 集成核显（Core Ultra 200V：Arc 130V / Arc 140V，Xe2_LPG `20.04`）** 完成 macOS 26 Tahoe 全栈适配与实机调优，同时保持上游 **Arc B580 / B570 / Pro B50 / Pro B60（BMG-G21/G31）** 代码路径 100% 兼容（`tools/parity/devices.py` = `0 problem(s)`）。
+> 本分支（`lnl-130v-typec-display`，基于 `lnl-130v` @ `d2f86de` 切出）在 **Intel Lunar Lake（Arc 130V / 140V）** 日常可用全栈驱动的基础上，新增 **通用 Type-C DP Alt Mode 外接显示器完整支持（Display 20.00 Pipe B + C20 PHY + PICA/FIA、双屏 120 Hz 零拷贝翻页、HiDPI、副屏硬件光标、热插拔与插坞冷启）**，同时保持上游 **Arc B580 / B570 / Pro B50 / Pro B60（BMG-G21/G31）** 代码路径 100% 兼容（`tools/parity/devices.py` = `0 problem(s)`）。
 
 ---
 
@@ -37,6 +37,18 @@
 - **macOS 原生 OLED/LCD 背光与 `x^2.2` 感知曲线**：通过 eDP DPCD AUX 控制亮度，内置纯整数 65 点 `x^2.2` 感知 LUT（`debug.intelxefb_bl_gamma=1`，支持运行期实时切换 A/B 对比）并跳过冗余 AUX 写入（解决低亮度第一格刺眼与高亮度段无感问题，2082 项单测全过）。
 - **Display 20.00 全套省电状态机（DMC v2.29 + DC6 + eDP PSR1 + 空闲 VBLANK 屏蔽）**：内嵌 `xe2lpd_dmc.bin`（`v2.29`），开机自动关闭 UEFI 残留的无用电源域（`PW_2 / PW_B / PW_C`，`CTL2: 0xfc0f -> 0x0c03`），默认开启 **DC6**（`debug.intelxefb_dc=2`）、**eDP PSR1 link-off**（`debug.intelxefb_psr=2`）与空闲 VBLANK 动态屏蔽（支持 `-intelxefb_nodmc` / `-intelxefb_nopsr` 开关）；实测静屏封装功耗从 **`8.9–11.7 W`** 降至 **`4.0 W`**（`GT 0.0 W`，`54 °C`，1 小时实测 847 次 DC5/DC6 切换、0 报错）。
 
+### 3b. Lunar Lake Type-C 外接显示（`-intelxefb_pipeb nmxheads=1`）— **`lnl-130v-typec-display` 新增**
+- **通用 Display 20.00（`Xe2_LPD`）Type-C DP Alt Mode 驱动（`IntelXeFB.kext` + `IntelXeLink` + `IntelXeDisplayPlan`）**：
+  - 完整实现 TCSS/IOM/FIA Type-C DP Alt Mode 握手（兼容扩展坞 Pin D 2-lane DP + USB 3.1 与直连线 Pin C/E 4-lane DP）、**C20 PHY MsgBus PLL/VDR 编程**、PICA 热插拔中断（`PICAINTERRUPT_IIR` / `XELPDP_PORT_HOTPLUG_CTL`）、`PW_2` + `PW_B` 电源域管理与 Display 20.00 双屏 DDB / SAGV 水位规划（`plan_test` 318/318 项全过）。
+  - 支持**多刷新率运行期无缝切换**（实测 `2560×1440 @ 60 Hz` HBR2×2 ↔ `120 Hz` HBR3×2，零 PHY 错误、零 underrun）与 **Apple Retina HiDPI 缩放模式**（实测 `G72 Max` `1920×1080@2x` / `3840×2160 @ 120 Hz`）。
+  - **插坞冷启 + 热插拔实测通过**：`adoptFirmwareMode()` 自动接管并恢复被 UEFI GOP 克隆缩放的内屏原生分辨率（`2880×1800`）；启动时安全关闭 UEFI 点亮的 Pipe B 及残留 `PORT_CLOCK_CTL` PLL；运行期热拔插正常且不影响扩展坞 USB 3.1 设备与内屏。
+- **双屏全硬件加速管线（`IntelXeFB.kext` + `IntelXe.kext` + `NMXAccel.kext` + `NVMTLDriver`）**：
+  - **Pipe B 硬件 VBLANK 中断 + 零拷贝扫描翻页**：为副屏分配独立 GGTT 槽位（`0xD0000000..0xDBFFFFFF`，6 × 32 MB）和 `DE_PIPE_IIR(1)` 硬件 VBLANK 中断（`CVDisplayLink` 2 秒实测双屏均精确 `240/240 = 120.00 Hz`）；`NMXAccel` 扩展按头隔离的 `gNmxScan[16]` / `gNmxPresented[32]`，Phase 4 零回读命中率 **100%**，`flip_late = 0`。
+  - **Pipe B 原生 256×256 ARGB 硬件光标（`0xDC000000`）**：独立 32-block 光标 DDB + LNL 系统内存 DMA 缓冲 + HiDPI 缩放坐标映射，副屏移动鼠标 0 GPU 合成开销。
+  - **多屏 `surfvram` 与缩放 HiDPI 深度修复**：
+    - `IntelXe` `svFrameBytes()` 遍历全部已连接屏幕（含 `IntelXeFramebufferPipe`）取最小帧阈值（带 50ms 热插拔刷新），`NMXAccel` 同步强制 `surfvram` 与 scan-out 互斥，彻底根治副屏分辨率小于主屏时合成表面误入 `surfvram` 导致的卡旧帧问题。
+    - `NVMTLDriver` 将 `NVMTL_SCANOUT_SLOTS` 扩至 `12`（60 秒空闲回收），并将 `g_ws_surf` 改为 128 槽写追踪开放寻址表，根治客户端窗口 `sid % 64` 哈希冲突踢掉 `3840×2160` 缩放中间层导致的同步 GPU flush 阻塞。
+
 ### 4. `NVMTLDriver` 桌面防闪屏与动画流畅度优化
 - **Electron / Chromium 多窗口闪屏根治（`nvmtl_isync_list`）**：突破单命令缓冲区 8 个共享 `IOSurface` 围栏上限（64 槽内联 + 动态堆扩容），解决 `surfvram=2` 下切换窗口时背景应用（Antigravity、QQ、网易云等）动效区闪屏。
 - **启动台（Launchpad）与 Dock 最小化/复原动画大幅提速**：
@@ -64,6 +76,7 @@
 | 跨进程共享 Tile4 + Flat-CCS（`4_TILED_LNL_CCS`） | 全桌面 **100% 实时 Tile4 `T4C` 覆盖**（含沙盒 Electron/Edge/Safari）；6×4K 合成带宽 **`+28%–43%`**（`57.9–62.0` vs `43.3–45.2 GB/s`），像素 **0** 误差 |
 | 视频硬件编解码（`vtencq` HEVC VBR） | **108.8 fps**（60/60 通过，Media GT 1200 MHz 满频） |
 | 静屏待机功耗（DMC v2.29 + DC6 + PSR1 link-off） | **4.0 W**（`IA 0.4 W / GT 0.0 W`，**54 °C**；较优化前 `8.9–11.7 W` 降幅 >55%） |
+| Type-C 外接双屏（`2880×1800@120Hz` + `G72 Max` `2560×1440@120Hz` / `1920×1080 HiDPI`） | 双屏精确 **120.00 Hz 硬件 VBLANK**（2s `240/240`）、**100% Phase 4 零回读**、**双屏硬件光标**、`flip_late=0`，插坞冷启与热插拔均已实测通过 |
 | 长时间日常运行健康度 | `CAT errors: 0` · `page faults: 0` · `bans: 0` · `TDR: 0` |
 
 ---
@@ -82,9 +95,9 @@
 - **`NVRAM -> Add -> 7C436110-AB2A-4BBB-A880-FE41995C9F82`**：
   - `boot-args`（String）必须包含：
     ```text
-    idlehalt=0 tlbto_us=0 -intelxe_allow_lnl amfi_get_out_of_my_way=0x1 -nmxkeepmetal nmxgamma=1 intelxefb_hidpi=1 intelxe_surfvram=2 intelxe_sys_flat_ccs=2
+    idlehalt=0 tlbto_us=0 -intelxe_allow_lnl amfi_get_out_of_my_way=0x1 -nmxkeepmetal nmxgamma=1 intelxefb_hidpi=1 intelxe_surfvram=2 intelxe_sys_flat_ccs=2 -intelxefb_pipeb nmxheads=1
     ```
-    > **切勿删除 `idlehalt=0`**（Lunar Lake 稳定运行必需）。
+    > **切勿删除 `idlehalt=0`**（Lunar Lake 稳定运行必需）；加入 **`-intelxefb_pipeb nmxheads=1`** 以启用 Type-C 外接显示与双屏硬件加速。
   - `csr-active-config`（Data）：`03080000`
 - **`Misc -> Security`**：`SecureBootModel = Disabled`
 - **`Kernel -> Quirks`**：`DisableIoMapper = true`、`ProvideCurrentCpuInfo = true`、`AppleXcpmCfgLock = true`
@@ -108,9 +121,9 @@
 
 ## 已知限制与待做项
 
-- **整机 S3 睡眠唤醒**：息屏唤醒（`pmset displaysleepnow`）**100% 正常**（含 OLED 亮度恢复）；整机深度睡眠暂未适配（Lunar Lake 轻薄本默认 S0ix Modern Standby，且 `IntelXe::gpuResume()` 仍需补齐 LNL GSC/HuC/1200 MHz 重载与 Flat-CCS 休眠保存恢复）。
+- **外接显示器状态下的 S0 Deep Idle 睡眠唤醒**：单内屏 S0 Deep Idle + Display 20.00 DC9 + `GFX0` PCI D3hot（`~1.0 W`、S0i2.1 `99.6%`）已稳定验证；连接 Type-C 外接屏时的睡眠唤醒回归测试待补充验证。
 - **Safari 硬件加速（已支持，需可选 SSV 一键安装）**：因 `com.apple.WebKit.GPU` 沙盒禁止 `mmap` `/Library/GPUBundles`，需运行 `sudo ./safari-ssv/install-safari-ssv.sh --apply` 将自包含 `NVMTLDriver.bundle`（含解码库）封入系统卷快照；实测 Safari Metal 渲染与 4K `VCS0` 硬解零拷贝均正常（macOS 系统更新后需重跑一次；Edge / Chrome / Firefox / Electron 应用无需 SSV 开箱即用）。
-- **Type-C 外接显示**：外接显示（Xe2_LPD C10/C20 PHY + PICA/FIA 完整 modeset）尚未实现。
+- **部分经扩展坞 HDMI 接入的外接屏被识别为 TV（`IOFBtv`）**：若显示器 EDID 的 CTA-861 HDMI 扩展块导致 macOS 隐藏 Retina HiDPI 选项，可通过 DisplayVendorID Override 写入纯净 128 字节 RGB-only `IODisplayEDID`（保留原生 60/120 Hz DTD）+ `scale-resolutions` 解锁完整 Apple Retina HiDPI。
 - **纯命令行 `ffmpeg` / VideoProc 首帧探测**：因 macOS 15/26 封锁第三方 `/Library/Video/Plug-Ins` 签名，编解码器在 `NVMTLDriver` 加载时动态注册；纯 CLI 进程首帧需用 `DYLD_INSERT_LIBRARIES` 预加载调用 `MTLCreateSystemDefaultDevice()` 的小 dylib，带界面的 OBS / QuickTime / Edge / IINA 均自动生效。
 
 ---

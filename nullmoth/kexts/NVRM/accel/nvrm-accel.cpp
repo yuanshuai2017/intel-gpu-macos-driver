@@ -1890,7 +1890,7 @@ static void nvAccelIopHome(IOService *fb, unsigned head);
 static bool nmxIopAsyncOn();
 static bool nmxIopAsyncStart(NVDisplayPipe *pipe, IOService *fb, unsigned head, IOSurface *s);
 static bool nmxIopAsyncBusy(const void *pipe);
-static void nmxNotePresented(unsigned sid);
+static void nmxNotePresented(unsigned sid, unsigned head);
 static void nmxCopyLock(bool lock);
 static void nmxHomeAfterCopy(IOService *fb, unsigned head);
 #endif
@@ -2044,7 +2044,7 @@ IOReturn NVDisplayPipe::performTransaction(IOAccelDisplayPipeTransaction2 *txn)
     }
     if (!s) NVIOP_FAIL(kIOReturnUnsupported, "plane resource %p is not an NVResource with a CPU mapping, and there is no IOSurface", ro);
 #ifdef NMX_ACCEL
-    nmxNotePresented(s->getSurfaceID());
+    nmxNotePresented(s->getSurfaceID(), head);
     // Stage 2: WindowServer committed this composite without waiting for the GPU (the plugin marked it pending); the
     // worker waits for it, presents it and completes the transaction (isTransactionComplete stays false until then).
     if (s->getPixelFormat() == 0x42475241u && nmxIopAsyncOn() && nmxIopAsyncStart(this, fb, head, s)) return kIOReturnSuccess;
@@ -2862,6 +2862,8 @@ static void *nmxSVRoot()
     }
     return gNVSVRoot;
 }
+static int nmxPresentedHead(unsigned sid);
+static bool nmxScanHasSid(unsigned sid);
 // "nmxSurfVram" / "nmxSurfDirty" (IntelXe.kext's SURFACE_VRAM / SURFACE_DIRTY ioctls, called without any IntelXe lock)
 static IOReturn nmxSurfVram(NMXSurfVramReq *p, bool dirty)
 {
@@ -2869,6 +2871,7 @@ static IOReturn nmxSurfVram(NMXSurfVramReq *p, bool dirty)
     p->entry = nullptr; p->status = NMX_SV_OFF;
     NVAccel *a = NVAccel::gAccel;
     if (!a || !p->task || !p->sid || p->plane > 15) { p->status = NMX_SV_BAD; return kIOReturnSuccess; }
+    const bool allowCreate = !dirty && (p->flags & NMX_SV_CREATE) && nmxPresentedHead(p->sid) < 0 && !nmxScanHasSid(p->sid);
     void *root = nmxSVRoot();
     if (!root) return kIOReturnSuccess;
     void *surf = _ZN13IOSurfaceRoot13lookupSurfaceEjP4task(root, p->sid, (task_t)p->task);
@@ -2895,7 +2898,7 @@ static IOReturn nmxSurfVram(NMXSurfVramReq *p, bool dirty)
                if (p->status) gNmxSVDirtyMiss++; else gNmxSVDirty++; }
     } else {
         if (vm->fIntelXe && !vm->fRmHandle) _ZN16IOAccelVidMemory4wireEv(vm);   // unwired by the family: wire it again (same VRAM)
-        if (!vm->fIntelXe && !vm->fRmHandle && !vm->fScanout && !vm->fParkHandle && (p->flags & NMX_SV_CREATE)) {
+        if (!vm->fIntelXe && !vm->fRmHandle && !vm->fScanout && !vm->fParkHandle && allowCreate) {
             gNmxSVPend.sid = p->sid; gNmxSVPend.plane = p->plane; gNmxSVPend.size = p->size > sbytes ? p->size : sbytes; gNmxSVPend.failed = false;
             _ZN16IOAccelVidMemory4wireEv(vm);
             gNmxSVPend.sid = 0; gNmxSVPend.size = 0;
@@ -2906,7 +2909,7 @@ static IOReturn nmxSurfVram(NMXSurfVramReq *p, bool dirty)
             if (nmxIntelXeCall("intelxeSurfRef", &g) == kIOReturnSuccess) { p->entry = vm->fIntelXe; p->size = vm->fBytes; p->status = NMX_SV_OK; gNmxSVImport++; }
             else p->status = NMX_SV_NO_VRAM;
         } else if (vm->fRmHandle || vm->fScanout || vm->fParkHandle) p->status = NMX_SV_OTHER_BACKING;
-        else p->status = (p->flags & NMX_SV_CREATE) ? NMX_SV_NO_VRAM : NMX_SV_NOT_FOUND;
+        else p->status = allowCreate ? NMX_SV_NO_VRAM : NMX_SV_NOT_FOUND;
     }
     const unsigned n = gNmxSVImport + gNmxSVDirty + gNmxSVDirtyMiss;
     if ((p->status && p->status != NMX_SV_DEMOTED) || n <= 8 || (n & 4095) == 0)
@@ -3876,14 +3879,15 @@ struct IntelXeScanoutPin {
 // The scan-out request version the framebuffer understands: 2 from IntelXeFB v4 on (property IntelXeFBScanoutVersion), else 1.
 static unsigned nmxFbScanoutVersion(IOService *fb)
 {
-    static IOService *cachedFb; static unsigned cachedV;
-    if (fb == cachedFb && cachedV) return cachedV;
+    if (!fb) return 1;
+    static IOService *cachedFb[kNvMaxFB]; static unsigned cachedV[kNvMaxFB];
+    for (unsigned i = 0; i < kNvMaxFB; i++) if (cachedFb[i] == fb && cachedV[i]) return cachedV[i];
     unsigned v = 1;
-    if (OSObject *o = fb ? fb->copyProperty("IntelXeFBScanoutVersion") : nullptr) {
+    if (OSObject *o = fb->copyProperty("IntelXeFBScanoutVersion")) {
         if (OSNumber *n = OSDynamicCast(OSNumber, o)) { v = n->unsigned32BitValue(); if (v < 1) v = 1; if (v > 4) v = 4; }
         o->release();
     }
-    cachedFb = fb; cachedV = v;
+    for (unsigned i = 0; i < kNvMaxFB; i++) if (!cachedFb[i]) { cachedFb[i] = fb; cachedV[i] = v; break; }
     return v;
 }
 static IOReturn nmxFbScanout(IOService *fb, NMXScanout *r)
@@ -3916,27 +3920,42 @@ static IOReturn nmxIntelXeCall(const char *fn, void *p1)
 // ─── scan-out bindings: surface ID -> GGTT slot (stage 3) ──────────────────────────────────────────────────────────
 enum { kNmxScOk = 0, kNmxScOff = 1, kNmxScNotPresented = 2, kNmxScGeometry = 3, kNmxScBusy = 4, kNmxScPin = 5,
        kNmxScNoSlot = 6, kNmxScNotFound = 7, kNmxScBad = 8, kNmxScNotWS = 9 };
-struct NMXScanBind { unsigned sid; uint32_t ggtt, gen, w, h, pitch; void *pin; void *owner; bool newer, readback; };   // newer: phase 4 (no readback); readback: op 3, never on the display
-static NMXScanBind gNmxScan[8];
+static constexpr unsigned kNmxScanSlots = 16;
+static constexpr unsigned kNmxPresentedSlots = 32;
+struct NMXScanBind { unsigned sid; uint32_t ggtt, gen, w, h, pitch; void *pin; void *owner; uint8_t head; bool newer, readback; };   // newer: phase 4 (no readback); readback: op 3, never on the display
+static NMXScanBind gNmxScan[kNmxScanSlots];
 static volatile SInt32 gNmxPinV1;   // IntelXe.kext answered that it has no pin version 2
 static SInt64 gCntNmxPinRuns;      // binds whose VRAM came in more than one DPA run
 static IOLock *gNmxScanLock;
-static unsigned gNmxPresented[8];
+static unsigned gNmxPresented[kNmxPresentedSlots];
+static uint8_t gNmxPresentedHead[kNmxPresentedSlots];
 static volatile UInt32 gNmxPresentedN;
-static void nmxNotePresented(unsigned sid)
+static void nmxNotePresented(unsigned sid, unsigned head)
 {
-    for (unsigned i = 0; i < 8; i++) if (gNmxPresented[i] == sid) return;
-    gNmxPresented[OSIncrementAtomic((volatile SInt32 *)&gNmxPresentedN) & 7] = sid;
+    for (unsigned i = 0; i < kNmxPresentedSlots; i++) if (gNmxPresented[i] == sid) { gNmxPresentedHead[i] = (uint8_t)head; return; }
+    const unsigned idx = (unsigned)OSIncrementAtomic((volatile SInt32 *)&gNmxPresentedN) & (kNmxPresentedSlots - 1);
+    gNmxPresentedHead[idx] = (uint8_t)head;
+    gNmxPresented[idx] = sid;
 }
-static bool nmxWasPresented(unsigned sid)
+static int nmxPresentedHead(unsigned sid)
 {
-    for (unsigned i = 0; i < 8; i++) if (gNmxPresented[i] == sid) return true;
-    return false;
+    for (unsigned i = 0; i < kNmxPresentedSlots; i++) if (gNmxPresented[i] == sid) return (int)gNmxPresentedHead[i];
+    return -1;
 }
 static IOLock *nmxScanLock()
 {
     if (!gNmxScanLock) { IOLock *l = IOLockAlloc(); if (l && !OSCompareAndSwapPtr(nullptr, l, (void *volatile *)&gNmxScanLock)) IOLockFree(l); }
     return gNmxScanLock;
+}
+static bool nmxScanHasSid(unsigned sid)
+{
+    IOLock *l = gNmxScanLock;
+    if (!l || !sid) return false;
+    bool hit = false;
+    IOLockLock(l);
+    for (unsigned i = 0; i < kNmxScanSlots; i++) if (gNmxScan[i].sid == sid) { hit = true; break; }
+    IOLockUnlock(l);
+    return hit;
 }
 static bool nmxScanLookup(unsigned sid, NMXScanBind *out)
 {
@@ -3944,7 +3963,7 @@ static bool nmxScanLookup(unsigned sid, NMXScanBind *out)
     if (!l) return false;
     bool hit = false;
     IOLockLock(l);
-    for (unsigned i = 0; i < 8; i++) if (gNmxScan[i].sid == sid) { *out = gNmxScan[i]; hit = true; break; }
+    for (unsigned i = 0; i < kNmxScanSlots; i++) if (gNmxScan[i].sid == sid) { *out = gNmxScan[i]; hit = true; break; }
     IOLockUnlock(l);
     return hit;
 }
@@ -3966,7 +3985,7 @@ static bool nmxScanNewer(unsigned sid)
     if (!l || !sid) return false;
     bool newer = false;
     if (!IOLockTryLock(l)) return true;
-    for (unsigned i = 0; i < 8; i++) if (gNmxScan[i].sid == sid && gNmxScan[i].newer && gNmxScan[i].pin) { newer = true; break; }
+    for (unsigned i = 0; i < kNmxScanSlots; i++) if (gNmxScan[i].sid == sid && gNmxScan[i].newer && gNmxScan[i].pin) { newer = true; break; }
     IOLockUnlock(l);
     return newer;
 }
@@ -3979,7 +3998,7 @@ static int nmxScanPageoff(unsigned sid, IOMemoryDescriptor *md, bool tryLock)
         while (!IOLockTryLock(l)) { if (++tries > 20) { OSAddAtomic64(1, &gCntNmxP4Busy); return -1; } IOSleep(1); }
     } else IOLockLock(l);
     void *pin = nullptr; uint64_t len = 0;
-    for (unsigned i = 0; i < 8; i++) if (gNmxScan[i].sid == sid && gNmxScan[i].newer && gNmxScan[i].pin) {
+    for (unsigned i = 0; i < kNmxScanSlots; i++) if (gNmxScan[i].sid == sid && gNmxScan[i].newer && gNmxScan[i].pin) {
         pin = gNmxScan[i].pin; len = (uint64_t)gNmxScan[i].pitch * gNmxScan[i].h; break; }
     if (pin) nmxIntelXeCall("intelxePinGet", pin);
     IOLockUnlock(l);
@@ -3994,7 +4013,7 @@ static int nmxScanPageoff(unsigned sid, IOMemoryDescriptor *md, bool tryLock)
     const bool ok = r == kIOReturnSuccess && q.err == 0;
     if (ok) {
         IOLockLock(l);
-        for (unsigned i = 0; i < 8; i++) if (gNmxScan[i].sid == sid && gNmxScan[i].pin == pin) gNmxScan[i].newer = false;
+        for (unsigned i = 0; i < kNmxScanSlots; i++) if (gNmxScan[i].sid == sid && gNmxScan[i].pin == pin) gNmxScan[i].newer = false;
         IOLockUnlock(l);
     }
     const SInt64 n = OSAddAtomic64(1, ok ? &gCntNmxP4Pageoff : &gCntNmxP4Fail);
@@ -4021,8 +4040,9 @@ static unsigned nmxScanDropLocked(unsigned i, bool force)
     NVAccel *a = NVAccel::gAccel;
     NMXScanout r; bzero(&r, sizeof r);
     r.op = 1; r.ggtt = b.ggtt; r.gen = b.gen; r.force = force;
+    IOService *fb = (a && b.head < kNvMaxFB && a->fFBs[b.head]) ? a->fFBs[b.head] : (a ? a->fFB : nullptr);
     // a readback binding (op 3) was never given to the framebuffer: nothing to unmap
-    IOReturn rr = b.readback ? kIOReturnSuccess : a ? nmxFbScanout(a->fFB, &r) : kIOReturnNotAttached;
+    IOReturn rr = b.readback ? kIOReturnSuccess : fb ? nmxFbScanout(fb, &r) : kIOReturnNotAttached;
     if (rr == kIOReturnBusy) return kNmxScBusy;
     // unmapped (or the framebuffer is gone, or never knew the slot): the VRAM can go
     if (rr != kIOReturnSuccess && rr != kIOReturnNotFound) NMXLOG("scan-out slot 0x%x of surface 0x%x: unmap answered 0x%x -- released anyway", b.ggtt, b.sid, (unsigned)rr);
@@ -4036,7 +4056,7 @@ static void nmxScanUnbindOwner(void *owner)
     IOLock *l = nmxScanLock();
     if (!l) return;
     IOLockLock(l);
-    for (unsigned i = 0; i < 8; i++) if (gNmxScan[i].sid && gNmxScan[i].owner == owner) nmxScanDropLocked(i, true);
+    for (unsigned i = 0; i < kNmxScanSlots; i++) if (gNmxScan[i].sid && gNmxScan[i].owner == owner) nmxScanDropLocked(i, true);
     IOLockUnlock(l);
 }
 // op 0 query (va 0: may this surface be bound?), 1 bind, 2 unbind, 3 bind for readback only.
@@ -4054,46 +4074,76 @@ static unsigned nmxScanOp(void *owner, task_t task, unsigned op, unsigned sid, u
     if (op == 2) {
         unsigned st = kNmxScNotFound;
         IOLockLock(l);
-        for (unsigned i = 0; i < 8; i++) if (gNmxScan[i].sid == sid && gNmxScan[i].owner == owner) { st = nmxScanDropLocked(i, false); break; }
+        for (unsigned i = 0; i < kNmxScanSlots; i++) if (gNmxScan[i].sid == sid && gNmxScan[i].owner == owner) { st = nmxScanDropLocked(i, false); break; }
         IOLockUnlock(l);
         return st;
     }
     const bool readback = op == 3;
+    unsigned head = 0;
+    IOService *fb = a->fFB;
     if (readback) {
         if (!gSurfGpuOn) return kNmxScOff;
         if (!w || !h || w > 16384 || h > 16384 || pitch < w * 4 || (pitch & 3) || size < (uint64_t)pitch * h) return kNmxScGeometry;
     } else {
-    if (!gNmxFlip || !gSurfGpuOn) return kNmxScOff;
-    if (!nmxWasPresented(sid)) return kNmxScNotPresented;
-    struct NVRMVramRequest q;
-    bzero(&q, sizeof q);
-    q.version = NVRM_VRAM_ABI_VERSION;
-    if (a->askFramebufferForScanout(&q, a->fFB) != kIOReturnSuccess || w != q.width || h != q.height || pitch != q.pitch ||
-        size < (uint64_t)pitch * h)
-        return kNmxScGeometry;
+        if (!gNmxFlip || !gSurfGpuOn) return kNmxScOff;
+        int ph = nmxPresentedHead(sid);
+        if (ph < 0) {
+            IOLockLock(l);
+            for (unsigned i = 0; i < kNmxScanSlots; i++)
+                if (gNmxScan[i].sid == sid && !gNmxScan[i].readback) { ph = (int)gNmxScan[i].head; break; }
+            IOLockUnlock(l);
+        }
+        if (ph < 0) return kNmxScNotPresented;
+        head = (unsigned)ph;
+        if (nmxHeadSkips(head, kNmxCapFlip)) return kNmxScOff;
+        fb = (head < kNvMaxFB && a->fFBs[head]) ? a->fFBs[head] : a->fFB;
+        struct NVRMVramRequest q;
+        bzero(&q, sizeof q);
+        q.version = NVRM_VRAM_ABI_VERSION;
+        if (a->askFramebufferForScanout(&q, fb) != kIOReturnSuccess || w != q.width || h != q.height || pitch != q.pitch ||
+            size < (uint64_t)pitch * h)
+            return kNmxScGeometry;
     }
     if (op == 0) {   // the answer names the slot when the surface is bound already
         IOLockLock(l);
-        for (unsigned i = 0; i < 8; i++) if (gNmxScan[i].sid == sid && ggttOut) *ggttOut = gNmxScan[i].ggtt;
+        for (unsigned i = 0; i < kNmxScanSlots; i++) if (gNmxScan[i].sid == sid && ggttOut) *ggttOut = gNmxScan[i].ggtt;
         IOLockUnlock(l);
         return kNmxScOk;
     }
     if ((op != 1 && op != 3) || !va) return kNmxScBad;
+    // Never bind a surface that already owns a surfvram backing (vm->fIntelXe): _vramOn writers bypass scan-out
+    // buffer copies while flips/page-offs would read a stale scan-out slot.
+    if (void *root = nmxSVRoot()) {
+        if (void *surf = _ZN13IOSurfaceRoot13lookupSurfaceEjP4task(root, sid, task)) {
+            bool hasSv = false;
+            if (nvFamLock(a, false)) {
+                void *cache = _ZN22IOGraphicsAccelerator223deviceCacheForIOSurfaceEP9IOSurfacej((void *)a, surf, 0);
+                OSObject *ctx = cache ? *(OSObject *volatile *)((unsigned char *)cache + 0x20) : nullptr;
+                NVResource *res = OSDynamicCast(NVResource, ctx);
+                NVVidMemory *vm = res ? nvres_vidmem(res) : nullptr;
+                hasSv = vm && vm->fIntelXe != nullptr;
+                if (cache) ((OSObject *)cache)->release();
+                nvFamUnlock(a);
+            }
+            ((OSObject *)surf)->release();
+            if (hasSv) return kNmxScBad;
+        }
+    }
     IOLockLock(l);
-    unsigned slot = 8;
-    for (unsigned i = 0; i < 8; i++) {
+    unsigned slot = kNmxScanSlots;
+    for (unsigned i = 0; i < kNmxScanSlots; i++) {
         if (gNmxScan[i].sid == sid) {   // a new buffer for a bound surface: the old binding goes first
             if (nmxScanDropLocked(i, false) != kNmxScOk) { IOLockUnlock(l); return kNmxScBusy; }
         }
-        if (!gNmxScan[i].sid && slot == 8) slot = i;
+        if (!gNmxScan[i].sid && slot == kNmxScanSlots) slot = i;
     }
-    if (slot == 8) { IOLockUnlock(l); OSAddAtomic64(1, &gCntNmxBindRefused); return kNmxScNoSlot; }
+    if (slot == kNmxScanSlots) { IOLockUnlock(l); OSAddAtomic64(1, &gCntNmxBindRefused); return kNmxScNoSlot; }
     // Pin: version 2 with DPA runs when both IntelXe.kext and the framebuffer (scan-out version 3) take them, so the BO
     // need not be one contiguous run; otherwise version 1 (one run).
     IntelXeScanoutPin pin; bzero(&pin, sizeof pin);
     IntelXeDpaRun *runs = nullptr; uint32_t runsCap = 0;
     IOReturn pr = kIOReturnUnsupported;
-    if (nmxFbScanoutVersion(a->fFB) >= 3 && !gNmxPinV1) {
+    if (nmxFbScanoutVersion(fb) >= 3 && !gNmxPinV1) {
         runsCap = 64;
         for (int tries = 0; tries < 2; tries++) {
             runs = (IntelXeDpaRun *)IOMalloc(runsCap * sizeof(IntelXeDpaRun));
@@ -4126,21 +4176,21 @@ static unsigned nmxScanOp(void *owner, task_t task, unsigned op, unsigned sid, u
     NMXScanout r; bzero(&r, sizeof r);
     r.op = 0; r.dpa = runs && pin.nRuns ? runs[0].dpa : pin.dpa; r.size = size; r.width = w; r.height = h; r.pitch = pitch;
     if (runs && pin.nRuns) { r.runs = runs; r.nRuns = pin.nRuns; }
-    IOReturn mr = readback ? kIOReturnSuccess : nmxFbScanout(a->fFB, &r);   // IntelXeFB copies the runs it keeps
+    IOReturn mr = readback ? kIOReturnSuccess : nmxFbScanout(fb, &r);   // IntelXeFB copies the runs it keeps
     if (runs) { if (pin.nRuns > 1) OSAddAtomic64(1, &gCntNmxPinRuns); IOFree(runs, runsCap * sizeof(IntelXeDpaRun)); runs = nullptr; }
     if (mr != kIOReturnSuccess) {
         nmxIntelXeCall("intelxeScanoutUnpin", pin.pin);
         IOLockUnlock(l);
         OSAddAtomic64(1, &gCntNmxBindRefused);
-        NMXLOG("scan-out bind of surface 0x%x: the framebuffer would not map VRAM 0x%llx +%llu (0x%x)", sid, pin.dpa, size, (unsigned)mr);
+        NMXLOG("scan-out bind of surface 0x%x (head %u): the framebuffer would not map VRAM 0x%llx +%llu (0x%x)", sid, head, pin.dpa, size, (unsigned)mr);
         return mr == kIOReturnNoResources ? kNmxScNoSlot : kNmxScGeometry;
     }
     NMXScanBind &b = gNmxScan[slot];
     b.sid = sid; b.ggtt = readback ? 0 : r.ggtt; b.gen = readback ? 0 : r.gen; b.w = w; b.h = h; b.pitch = pitch; b.pin = pin.pin; b.owner = owner;
-    b.readback = readback;
+    b.head = (uint8_t)head; b.readback = readback;
     IOLockUnlock(l);
     const SInt64 n = OSAddAtomic64(1, &gCntNmxBinds);
-    if (n < 16) ALOG("nmx: surface 0x%x %ux%u pitch %u: %s at VRAM 0x%llx, GGTT 0x%x", sid, w, h, pitch, readback ? "readback buffer (not displayed)" : "scan-out buffer", pin.dpa, b.ggtt);
+    if (n < 24) ALOG("nmx: surface 0x%x (head %u) %ux%u pitch %u: %s at VRAM 0x%llx, GGTT 0x%x", sid, head, w, h, pitch, readback ? "readback buffer (not displayed)" : "scan-out buffer", pin.dpa, b.ggtt);
     if (ggttOut) *ggttOut = r.ggtt;
     return kNmxScOk;
 }
@@ -4218,7 +4268,7 @@ IOReturn IOAccelNMXPresent::externalMethod(uint32_t selector, IOExternalMethodAr
                 bool bound = false;
                 IOLock *l = nmxScanLock();
                 if (l) { IOLockLock(l);
-                    for (unsigned i = 0; i < 8; i++) if (gNmxScan[i].sid == sid && gNmxScan[i].owner == this) { gNmxScan[i].newer = true; bound = true; }
+                    for (unsigned i = 0; i < kNmxScanSlots; i++) if (gNmxScan[i].sid == sid && gNmxScan[i].owner == this) { gNmxScan[i].newer = true; bound = true; }
                     IOLockUnlock(l); }
                 if (!bound) st = kNmxScNotFound;
                 else {
@@ -4232,7 +4282,7 @@ IOReturn IOAccelNMXPresent::externalMethod(uint32_t selector, IOExternalMethodAr
                         nvFamUnlock(a);
                     }
                     if (!marked) {   // the CPU would not reach the page-off: no newer pages without a readback
-                        if (l) { IOLockLock(l); for (unsigned i = 0; i < 8; i++) if (gNmxScan[i].sid == sid) gNmxScan[i].newer = false; IOLockUnlock(l); }
+                        if (l) { IOLockLock(l); for (unsigned i = 0; i < kNmxScanSlots; i++) if (gNmxScan[i].sid == sid) gNmxScan[i].newer = false; IOLockUnlock(l); }
                         OSAddAtomic64(1, &gCntNmxP4MarkNoRes);
                         st = kNmxScBad;
                     } else { OSAddAtomic64(1, &gCntNmxP4Mark); st = kNmxScOk; }
@@ -4464,7 +4514,7 @@ static bool nmxPresent(NMXIopAsync *e, IOSurface *s)
     const bool noFlip = nmxHeadSkips(e->head, kNmxCapFlip);
     if (gNmxFlip && !noFlip) {
         NMXScanBind b;
-        if (nmxScanLookup(sid, &b) && !b.readback && b.w == s->getWidth() && b.h == s->getHeight()) {
+        if (nmxScanLookup(sid, &b) && !b.readback && b.head == e->head && b.w == s->getWidth() && b.h == s->getHeight()) {
             if (nmxIntelXeCall("intelxeL2Flush", nullptr) != kIOReturnSuccess) {
                 // the slot may still be partly in the GPU's L2: never scan it out unflushed
                 OSAddAtomic64(1, &gCntNmxL2Fail);

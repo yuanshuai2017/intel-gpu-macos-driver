@@ -45,18 +45,27 @@ struct Port {
 	uint32_t clkSel;    // TRANS_CLK_SEL = TGL_TRANS_CLK_SEL_PORT(phy) = (phy + 1) << 28 (display 13+)
 	const char *name;
 };
-inline bool portInfo(int port, Port *p)
+inline bool portInfo(int port, Port *p, bool isLnl = false)
 {
 	static const char *const kNames[] = { "A", "B", "C", "TC1", "TC2", "TC3", "TC4" };
 	if (port != kPortA && (port < kPortTc1 || port > kPortTc1 + 3)) return false;
 	p->port = port;
 	p->phy = port == kPortA ? 0 : 5 + port - kPortTc1;
-	p->aux = port == kPortA ? 0x64010u : 0x16F210u + (uint32_t)(port - kPortTc1) * 0x200u;
-	p->hpd = port == kPortA ? 1u << 16 : 1u << (24 + port - kPortTc1);
+	p->aux = port == kPortA ? (isLnl ? 0x16FA10u : 0x64010u) : 0x16F210u + (uint32_t)(port - kPortTc1) * 0x200u;
+	p->hpd = port == kPortA ? 1u << 16 : (isLnl ? 1u << (16 + port - kPortTc1) : 1u << (24 + port - kPortTc1));
 	p->ddiSel = (uint32_t)port + 1;
 	p->clkSel = (uint32_t)(p->phy + 1) << 28;
 	p->name = kNames[port];
 	return true;
+}
+// Lunar Lake / Xe2_LPD Type-C DP Alt Mode pin assignment (TCSS_DDI_STATUS bits 28:25, intel_tc.c:lnl_tc_port_get_max_lane_count)
+// and CX0 PHY owned lane mask (intel_cx0_phy.c:intel_cx0_get_owned_lane_mask): Pin D = 2 DP lanes (PHY lane 0 only;
+// lane 1 stays owned by USB 3.x), Pin C/E = 4 DP lanes (both PHY lanes 0+1).
+constexpr int tcPinMaxLanes(uint32_t pinAssign) { return (pinAssign == 3u || pinAssign == 5u) ? 4 : (pinAssign == 4u ? 2 : 0); }
+constexpr uint8_t tcOwnedLaneMask(int tcMaxLanes) { return tcMaxLanes > 2 ? 0x3u : 0x1u; }
+constexpr const char *tcPinName(uint32_t pinAssign)
+{
+	return pinAssign == 3u ? "C" : pinAssign == 4u ? "D" : pinAssign == 5u ? "E" : pinAssign == 6u ? "F" : "?";
 }
 // "a", "tc1".."tc4" (case-insensitive) -> enum port, -1 otherwise
 inline int portFromName(const char *s)
@@ -206,6 +215,13 @@ constexpr uint32_t minCdclk(uint32_t pixelRate) { return divRoundUp((uint64_t)pi
 // intel_bw_crtc_min_cdclk: "Maximum Pipe Read Bandwidth", data rate (kB/s) x 10 / 512
 constexpr uint32_t bwMinCdclk(uint64_t dataRate) { return divRoundUp(dataRate * 10, 512); }
 constexpr uint32_t kBmgCdclk = 652800;   // xe2hpd_cdclk_table: the only entry
+// Live CDCLK in kHz: BMG is fixed 652.8 MHz; LNL (Display 20.00) reads PMDEMAND_REQ1 bits 30:20 (MHz, e.g. 480 MHz)
+constexpr uint32_t liveCdclkKhz(uint32_t pmd1, bool isLnl)
+{
+	if (!isLnl) return kBmgCdclk;
+	const uint32_t mhz = (pmd1 >> 20) & 0x7FFu;
+	return mhz ? mhz * 1000u : 480000u;
+}
 // bdw_set_pipe_misc at 24 bpp, RGB, no dither (display 12+: PIPE_MISC_PIXEL_ROUNDING_TRUNC, bit 8; BPC_8 = 0)
 constexpr uint32_t kPipeMisc = 1u << 8;
 // icl_set_pipe_chicken (read-modify-write): PER_PIXEL_ALPHA_BYPASS_EN 7, PIXEL_ROUNDING_TRUNC_FB_PASSTHRU 15,
@@ -434,25 +450,27 @@ inline bool vblankTooShort(const Timing &t, uint32_t wm0Lines, uint32_t latency)
 // use_sagv_wm (tgl_crtc_can_enable_sagv for a new pipe: no plane with WM0 enabled and its SAGV WM0 disabled).
 // alloc: the pipe's DDB (skl_crtc_allocate_ddb, MBUS-relative). False: no level fits ("exceeds system DDB
 // limitations") or the vblank allows no level.
-inline bool pipeWm(const Timing &t, uint32_t planeW, const Latency &lat, const Ddb &alloc, int numActive, PipeWm *o)
+inline bool pipeWm(const Timing &t, uint32_t planeW, const Latency &lat, const Ddb &alloc, int numActive, PipeWm *o, bool hwSagvWm = false)
 {
 	*o = {};
 	const WmParams p = wmParams(planeW, 4, t.clock, t.htotal);   // pixel_rate = crtc_clock (no pfit), plane rate = pixel rate
-	for (int level = 0; level < kWmLevels; level++) o->wm[level] = planeWm(p, lat.us[level]);
+	const int maxLevels = hwSagvWm ? 6 : kWmLevels;
+	for (int level = 0; level < maxLevels; level++) o->wm[level] = planeWm(p, lat.us[level]);
+	for (int level = maxLevels; level < kWmLevels; level++) o->wm[level].minDdb = kRejected;
 	o->trans = transWm(o->wm[0]);
 	o->sagv0 = planeWm(p, lat.sagvUs ? lat.sagvUs + lat.us[0] : 0);
 	o->sagvTrans = transWm(o->sagv0);
 	// skl_wm_check_vblank (level 0 counts with latency 0)
 	const uint32_t wm0Lines = o->wm[0].lines;
 	o->vblankMaxLevel = -1;
-	for (int level = kWmLevels - 1; level >= 0; level--) {
+	for (int level = maxLevels - 1; level >= 0; level--) {
 		uint32_t l = lat.us[level];
 		if (l == 0) continue;
 		if (level == 0) l = 0;
 		if (!vblankTooShort(t, wm0Lines, l)) { o->vblankMaxLevel = level; break; }
 	}
 	if (o->vblankMaxLevel < 0) return false;
-	for (int level = o->vblankMaxLevel + 1; level < kWmLevels; level++) o->wm[level].enable = false;
+	for (int level = o->vblankMaxLevel + 1; level < maxLevels; level++) o->wm[level].enable = false;
 	if (lat.sagvUs && vblankTooShort(t, wm0Lines, lat.sagvUs)) { o->sagv0.enable = false; o->sagvTrans.enable = false; }
 	// skl_crtc_allocate_plane_ddb
 	uint32_t start = alloc.start, size = alloc.size();
@@ -461,7 +479,7 @@ inline bool pipeWm(const Timing &t, uint32_t planeW, const Latency &lat, const D
 	if (o->cursorBlocks >= size) return false;
 	size -= o->cursorBlocks;
 	o->cursor = { alloc.end - o->cursorBlocks, alloc.end };
-	int level = kWmLevels - 1;
+	int level = maxLevels - 1;
 	for (; level >= 0; level--) {   // the cursor is off: its watermarks are 0 and always fit
 		const uint32_t blocks = o->wm[level].minDdb;
 		if (blocks <= size) { size -= blocks; break; }
@@ -469,17 +487,27 @@ inline bool pipeWm(const Timing &t, uint32_t planeW, const Latency &lat, const D
 	o->ddbLevel = level;
 	if (level < 0) return false;
 	o->plane = { start, start + o->wm[level].minDdb + size };   // the extra blocks all go to plane 1 (the only data rate)
-	for (int l = level + 1; l < kWmLevels; l++) {
+	for (int l = level + 1; l < maxLevels; l++) {
 		if (o->wm[l].minDdb > o->plane.size()) o->wm[l] = {};   // skl_check_wm_level
 		if (!o->wm[l].enable) { o->wm[l].blocks = o->wm[l - 1].blocks; o->wm[l].lines = o->wm[l - 1].lines; }   // copy WA
 	}
 	if (o->trans.minDdb > o->plane.size()) o->trans = {};
 	if (o->sagv0.minDdb > o->plane.size()) o->sagv0 = {};
 	if (o->sagvTrans.minDdb > o->plane.size()) o->sagvTrans = {};
-	o->useSagv = !(o->wm[0].enable && !o->sagv0.enable);
-	// skl_write_plane_wm: skl_plane_wm_level / skl_plane_trans_wm pick the SAGV ones for level 0 / transition
-	for (int l = 0; l < kWmLevels; l++) o->regWm[l] = wmReg(l == 0 && o->useSagv ? o->sagv0 : o->wm[l]);
-	o->regTrans = wmReg(o->useSagv ? o->sagvTrans : o->trans);
+	o->useSagv = !hwSagvWm && !(o->wm[0].enable && !o->sagv0.enable);
+	// skl_write_plane_wm:
+	//   !HAS_HW_SAGV_WM (BMG): level 0 / transition carry SAGV WMs when useSagv; slots 6-7 are levels 6-7.
+	//   HAS_HW_SAGV_WM  (LNL): slots 0-5 carry normal levels 0-5; slot 6 (0x70258) = PLANE_WM_SAGV,
+	//                          slot 7 (0x7025C) = PLANE_WM_SAGV_TRANS, regTrans (0x70268) = normal transition WM.
+	if (hwSagvWm) {
+		for (int l = 0; l < 6; l++) o->regWm[l] = wmReg(o->wm[l]);
+		o->regWm[6] = wmReg(o->sagv0);
+		o->regWm[7] = wmReg(o->sagvTrans);
+		o->regTrans = wmReg(o->trans);
+	} else {
+		for (int l = 0; l < kWmLevels; l++) o->regWm[l] = wmReg(l == 0 && o->useSagv ? o->sagv0 : o->wm[l]);
+		o->regTrans = wmReg(o->useSagv ? o->sagvTrans : o->trans);
+	}
 	o->regBufCfg = ddbReg(o->plane);
 	o->regCurBufCfg = ddbReg(o->cursor);
 	return true;
@@ -568,6 +596,7 @@ struct LiveState {
 	uint32_t lat01, lat23, lat45, latSagv;
 	uint32_t memGlobal, qgvLow[8];
 	uint32_t pwCtl2, transconfB;                     // power well requests, the second pipe's TRANSCONF
+	bool isLnl;                                      // Display 20.00 (Xe2_LPD / Lunar Lake): HAS_HW_SAGV_WM, TC PHYs, dynamic CDCLK
 };
 struct Request {
 	int pipe;                                       // the second pipe (B)
@@ -618,10 +647,10 @@ struct Plan {
 	PmDemand pmdNow, pmdPre, pmdPost;
 	uint32_t pmd0Pre, pmd1Pre, pmd0Post, pmd1Post;
 	int pwIdx;
-	uint32_t bwMBps, needMBps, maxCdclkNeeded;
+	uint32_t bwMBps, needMBps, maxCdclkNeeded, cdclkKhz;
 };
 inline void planPipe(const Timing &t, const Link &link, int pipe, uint8_t activePipes, bool joined, const uint32_t weight[4],
-                     const Latency &lat, PipePlan *pp)
+                     const Latency &lat, PipePlan *pp, bool hwSagvWm = false)
 {
 	*pp = {};
 	pp->t = t;
@@ -631,7 +660,7 @@ inline void planPipe(const Timing &t, const Link &link, int pipe, uint8_t active
 	pp->linetime = linetimeWm(t.htotal, t.clock);
 	pp->slices = dbufSlices(pipe, activePipes, joined);
 	pp->ddb = pipeDdb(pipe, activePipes, joined, weight, &pp->mbusOffset);
-	pp->wmOk = pipeWm(t, t.hdisplay, lat, pp->ddb, popcount8(activePipes), &pp->wm);
+	pp->wmOk = pipeWm(t, t.hdisplay, lat, pp->ddb, popcount8(activePipes), &pp->wm, hwSagvWm);
 	pp->dbox = mbusDboxCtl(joined);
 	pp->minCdclk = umax(minCdclk(t.clock), bwMinCdclk(dataRate(t.clock)));
 }
@@ -644,21 +673,22 @@ inline int computePlan(const LiveState &s, const Request &q, Plan *o)
 	// pipe A as it runs: port and lanes from TRANS_DDI_FUNC_CTL, port clock from DDI_CLK_VALFREQ, pixel clock from the link
 	// M/N (intel_dotclock_calculate: link M x link symbol clock / link N, rounded up)
 	const uint32_t selA = (s.funcCtl >> 27) & 0xF, wA = (s.funcCtl >> 1) & 7;
-	if (!selA || !portInfo((int)selA - 1, &o->portA) || !s.valfreq || !s.linkN) { o->err = kPipeA; return o->err; }
+	if (!selA || !portInfo((int)selA - 1, &o->portA, s.isLnl) || !s.valfreq || !s.linkN) { o->err = kPipeA; return o->err; }
 	const uint32_t clockA = divRoundUp((uint64_t)(s.linkM & 0xFFFFFF) * s.valfreq, s.linkN & 0xFFFFFF);
 	const Timing ta = timingFromRegs(s.htotal, s.hsync, s.vtotal, s.vsync, s.funcCtl, clockA);
 	const Link linkA = { s.valfreq, wA == 4 ? 3u : wA + 1, 24 };   // DDI_PORT_WIDTH(lanes) = lanes - 1, but 3 lanes = 4
 	uint32_t weight[4] = {};
 	weight[pa] = ta.hdisplay;
-	planPipe(ta, linkA, pa, (uint8_t)(1u << pa), mbusJoined((uint8_t)(1u << pa)), weight, lat, &o->a);
+	planPipe(ta, linkA, pa, (uint8_t)(1u << pa), mbusJoined((uint8_t)(1u << pa)), weight, lat, &o->a, s.isLnl);
 	o->joinedNow = s.mbusCtl & MBUS_JOIN;
 	o->aPlaneNow = ddbFromReg(s.planeBufCfg);
 	o->aCursorNow = ddbFromReg(s.curBufCfg);
 	o->trackerNow = (s.dbufCtl[0] >> 16) & 7;
 	for (int i = 0; i < kNumSlices; i++) if (s.dbufCtl[i] & DBUF_POWER_STATE) o->slicesNow = (uint8_t)(o->slicesNow | (1u << i));
 	o->pmdNow = pmdemandFromRegs(s.pmd0, s.pmd1);
+	o->cdclkKhz = liveCdclkKhz(s.pmd1, s.isLnl);
 	// the second output
-	if (!portInfo(q.port, &o->portB)) { o->err = kBadPort; return o->err; }
+	if (!portInfo(q.port, &o->portB, s.isLnl)) { o->err = kBadPort; return o->err; }
 	if (q.port == o->portA.port) { o->err = kPortInUse; return o->err; }
 	if (pb == pa || pb < 0 || pb > 3 || (s.transconfB & (1u << 31))) { o->err = kPipeInUse; return o->err; }
 	if (!timingSane(q.mode)) { o->err = kBadMode; return o->err; }
@@ -667,17 +697,25 @@ inline int computePlan(const LiveState &s, const Request &q, Plan *o)
 	const uint8_t both = (uint8_t)(1u << pa | 1u << pb);
 	o->joinedAfter = mbusJoined(both);
 	weight[pb] = q.mode.hdisplay;
-	planPipe(ta, linkA, pa, both, o->joinedAfter, weight, lat, &o->a2);
-	planPipe(q.mode, linkB, pb, both, o->joinedAfter, weight, lat, &o->b);
+	planPipe(ta, linkA, pa, both, o->joinedAfter, weight, lat, &o->a2, s.isLnl);
+	planPipe(q.mode, linkB, pb, both, o->joinedAfter, weight, lat, &o->b, s.isLnl);
 	o->slicesAfter = (uint8_t)(enabledSlices(both, o->joinedAfter) | o->slicesNow);
-	o->mbusCtlAfter = (s.mbusCtl & ~(MBUS_JOIN | MBUS_HASHING_1x4 | MBUS_PIPE_SELECT_MASK)) | mbusCtlBits(o->joinedAfter, pa);
-	o->trackerAfter = dbufMinTracker(o->joinedAfter);
+	if (s.isLnl && !o->joinedNow && !o->joinedAfter) {
+		// Display 20.00 already unjoined: keep MBUS_CTL (including MBUS_TRANSLATION_THROTTLE_MIN) and MIN_TRACKER_STATE_SERVICE intact
+		o->mbusCtlAfter = s.mbusCtl;
+		o->trackerAfter = o->trackerNow;
+	} else {
+		o->mbusCtlAfter = (s.mbusCtl & ~(MBUS_JOIN | MBUS_HASHING_1x4 | MBUS_PIPE_SELECT_MASK)) | mbusCtlBits(o->joinedAfter, pa);
+		o->trackerAfter = dbufMinTracker(o->joinedAfter);
+	}
 	o->pwIdx = pipePowerWell(pb);
 	// pipe A keeps its DDB when its plane and cursor blocks lie inside its two-pipe range and its MBUS bank does not move
 	// (PLANE_BUF_CFG is bank-relative: pipe A stays in the S1/S2 bank, a panel on pipe B would move to S3/S4)
 	o->aKeepsDdb = o->aPlaneNow.end <= o->a2.ddb.end && o->aCursorNow.end <= o->a2.ddb.end && o->a.mbusOffset == o->a2.mbusOffset;
-	// PMDEMAND: the current request -> two pipes (pre: the larger of both, post: the new one)
-	const PmDemand pmNew = pmdemandFor(o->pmdNow, 2, o->slicesAfter, o->portA.phy == o->portB.phy ? 1 : 2, umax(linkA.rate, linkB.rate));
+	// PMDEMAND: on LNL (Display 20.00), Type-C PHYs are excluded from active_phys (intel_pmdemand_update_active_non_tc_phys)
+	const int pmdPhys = s.isLnl ? (o->pmdNow.phys ? (int)o->pmdNow.phys : 1) : (o->portA.phy == o->portB.phy ? 1 : 2);
+	PmDemand pmNew = pmdemandFor(o->pmdNow, 2, o->slicesAfter, pmdPhys, umax(linkA.rate, linkB.rate));
+	if (s.isLnl && o->pmdNow.plls > pmNew.plls) pmNew.plls = o->pmdNow.plls;
 	o->pmdPre = pmdemandMax(o->pmdNow, pmNew);
 	o->pmdPost = pmNew;
 	o->pmd0Pre = s.pmd0; o->pmd1Pre = s.pmd1; pmdemandToRegs(o->pmdPre, &o->pmd0Pre, &o->pmd1Pre);
@@ -685,7 +723,7 @@ inline int computePlan(const LiveState &s, const Request &q, Plan *o)
 	o->bwMBps = deratedBwMBps(s.memGlobal, s.qgvLow, 8);
 	o->needMBps = divRoundUp(dataRate(ta.clock) + dataRate(q.mode.clock), 1000);
 	o->maxCdclkNeeded = umax(o->a.minCdclk, o->b.minCdclk);
-	if (o->b.minCdclk > kBmgCdclk) o->err = kCdclk;
+	if (o->b.minCdclk > o->cdclkKhz) o->err = kCdclk;
 	else if (!o->aKeepsDdb) o->err = kDdbA;
 	else if (!o->b.wmOk) o->err = o->b.wm.vblankMaxLevel < 0 ? kVblank : kDdbB;
 	else if (o->bwMBps && o->needMBps > o->bwMBps) o->err = kBandwidth;

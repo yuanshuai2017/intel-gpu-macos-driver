@@ -269,6 +269,68 @@ static void testSecondFb()
 	CHECK(!sameTiming(t, u), "sameTiming sees the sync polarity");
 }
 
+static void testLnlTypeC()
+{
+	// Xe2_LPD (Lunar Lake, Display 20.00): Port A AUX at PICA 0x16FA10, TC1..TC4 HPD in PICA bits 16..19
+	Port p = {};
+	CHECK(portInfo(0, &p, true), "LNL Port A");
+	EQ(p.aux, 0x16FA10u); EQ(p.phy, 0); EQ(p.ddiSel, 1); EQ(p.clkSel, 1u << 28);
+	CHECK(portInfo(3, &p, true), "LNL Port TC1");
+	EQ(p.aux, 0x16F210u); EQ(p.hpd, 1u << 16); EQ(p.phy, 5); EQ(p.ddiSel, 4); EQ(p.clkSel, 6u << 28);
+	CHECK(portInfo(4, &p, true), "LNL Port TC2");
+	EQ(p.aux, 0x16F410u); EQ(p.hpd, 1u << 17); EQ(p.phy, 6);
+
+	// Pin Assignment C/D/E -> max lanes & CX0 owned lane mask
+	EQ(tcPinMaxLanes(3), 4); EQ(tcOwnedLaneMask(4), 3);   // Pin C: 4-lane DP
+	EQ(tcPinMaxLanes(4), 2); EQ(tcOwnedLaneMask(2), 1);   // Pin D: 2-lane DP + USB3 (lane 0 only!)
+	EQ(tcPinMaxLanes(5), 4); EQ(tcOwnedLaneMask(0), 1);
+	EQ(tcPinMaxLanes(0), 0);
+
+	// Live H3C MegaBook 14 Lunar Lake state (probed 2026-12-07):
+	// Pipe A: eDP 2880x1800@120Hz (749.72 MHz) on Port A, unjoined MBUS (0x1c024800), DDB 0..2016 + cur 2016..2048,
+	// CDCLK 480 MHz in PMDEMAND_REQ1 (0x1e021c23), HW SAGV WM, LPDDR5X 8ch 4 QGV points.
+	LiveState s = {};
+	s.isLnl = true;
+	s.pipeA = 0;
+	s.htotal = 0x0cb50b3fu; s.hblank = 0x0cb50b3fu; s.hsync = 0x0c750c71u;
+	s.vtotal = 0x077f0707u; s.vblank = 0x077f0707u; s.vsync = 0x07780777u;
+	s.pipesrc = 0x0b3f0707u; s.funcCtl = 0x8a000006u; s.transconf = 0xc0000000u;
+	s.dataM = 0x7e2c6d8au; s.dataN = 0x00800000u; s.linkM = 0x000b1b61u; s.linkN = 0x00080000u;
+	s.valfreq = 540000u;
+	s.planeBufCfg = 0x07df0000u; s.curBufCfg = 0x07ff07e0u;
+	s.mbusCtl = 0x1c024800u; s.dbox[0] = 0xa9030a48u;
+	for (int i = 0; i < 4; i++) s.dbufCtl[i] = 0xc0420000u;
+	s.pmd0 = 0xffff1072u; s.pmd1 = 0x1e021c23u;
+	s.lat01 = 0x005f0000u; s.lat23 = 0x005f005fu; s.lat45 = 0x005f0058u; s.latSagv = 0x0000000cu;
+	s.memGlobal = 0x00000482u;
+	s.qgvLow[0] = 0x30300090u; s.qgvLow[1] = 0x58580120u; s.qgvLow[2] = 0x78780180u; s.qgvLow[3] = 0xa0a00200u;
+	s.pwCtl2 = 0x00000c03u;
+
+	Plan pl = {};
+	// 1080p60 on TC1 with Pin Assignment D (2 lanes max, HBR2/HBR3 dock)
+	EQ(computePlan(s, Request{ 1, 3, k1080, 540000, 2 }, &pl), kOk);
+	EQ(pl.cdclkKhz, 480000u);
+	EQ(pl.b.link.lanes, 2u); EQ(pl.b.link.rate, 270000u);   // 1080p60 needs 445.5 MB/s -> HBR1 x2 (540 MB/s)
+	CHECK(pl.aKeepsDdb, "LNL Pipe A stays in S1+S2");
+	EQ(pl.mbusCtlAfter, s.mbusCtl);                          // unjoined MBUS_CTL preserved untouched
+	EQ(pl.trackerAfter, 2u);                                 // LNL min tracker (2) preserved untouched
+	// HAS_HW_SAGV_WM: regWm[0] is normal WM0 (not SAGV), regWm[6] is SAGV WM0, regWm[7] is SAGV TRANS
+	EQ(pl.b.wm.useSagv, 0);
+	EQ(pl.b.wm.regWm[0], wmReg(pl.b.wm.wm[0]));
+	EQ(pl.b.wm.regWm[6], wmReg(pl.b.wm.sagv0));
+	EQ(pl.b.wm.regWm[7], wmReg(pl.b.wm.sagvTrans));
+	EQ(pl.b.wm.regTrans, wmReg(pl.b.wm.trans));
+	// PMDEMAND: non-TC phys preserved (2), pipes = 2
+	EQ(pl.pmdPost.pipes, 2u); EQ(pl.pmdPost.phys, 2u); EQ(pl.pmdPost.cdclkMhz, 480u);
+	// 4K@60 (533.25 MHz) on Pin D (2 lanes, HBR3 810 MHz) fits 480 MHz CDCLK (267 MHz <= 480 MHz) and HBR3 x2 (1620 MB/s >= 1600 MB/s)
+	const Timing k4k60 = { 533250, 3840, 3888, 3920, 4000, 2160, 2163, 2168, 2222, true, false };
+	EQ(computePlan(s, Request{ 1, 3, k4k60, 810000, 2 }, &pl), kOk);
+	EQ(pl.b.link.rate, 810000u); EQ(pl.b.link.lanes, 2u);
+	// Mode above 2 x 480 MHz CDCLK (960 MHz) must be refused with kCdclk
+	Timing kTooFast = k4k60; kTooFast.clock = 970000;
+	EQ(computePlan(s, Request{ 1, 3, kTooFast, 810000, 4 }, &pl), kCdclk);
+}
+
 int main()
 {
 	testSecondFb();
@@ -279,6 +341,7 @@ int main()
 	testWm();
 	testPmdemand();
 	testPlan();
+	testLnlTypeC();
 	printf("plan_test: %d checks, %d failed\n", checks, fails);
 	return fails ? 1 : 0;
 }

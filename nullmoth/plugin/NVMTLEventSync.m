@@ -401,7 +401,7 @@ static BOOL nvmtl_ws_presented(NVMTLTexture *t) {
 // accelerator resource, whose page-off makes the CPU lock wait for the GPU (nvmtl_ws_kernel_resource).
 static BOOL nvmtl_ws_gpu_intermediate(NVMTLTexture *t) {
     NVMTLTexture *r = t->_parent ? t->_parent : t;
-    return r->_surf && nvmtl_ws_written_streaming((uint32_t)IOSurfaceGetID(r->_surf), 20) && nvmtl_ws_kernel_resource(r);
+    return r->_surf && nvmtl_ws_written_streaming((uint32_t)IOSurfaceGetID(r->_surf), 8) && nvmtl_ws_kernel_resource(r);
 }
 static void nvmtl_ws_note_captures(NVMTLCommandBuffer *cb) {
     cb->_wsCaptureWait = NO;

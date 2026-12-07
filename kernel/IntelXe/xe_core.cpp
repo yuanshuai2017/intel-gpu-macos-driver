@@ -10731,32 +10731,39 @@ struct SvScanoutInfo {   // nvrm_vram_abi.h struct NVRMVramRequest, same layout
 	unsigned int width, height, pitch;
 	unsigned long long allocationCookie;
 };
-static IOService *svFb() {
-	static IOService *f;
-	if (f && !f->isInactive()) return f;
-	if (OSDictionary *m = IOService::serviceMatching("IntelXeFramebuffer")) {
-		IOService *n = nullptr;
-		if (OSIterator *it = IOService::getMatchingServices(m)) {
-			if ((n = OSDynamicCast(IOService, it->getNextObject()))) n->retain();
-			it->release();
-		}
-		m->release();
-		if (n && !OSCompareAndSwapPtr(nullptr, n, (void *volatile *)&f)) n->release();
-	}
-	return f;
-}
-static uint64_t svFrameBytes() {
+static uint64_t svFrameBytes(bool refresh = false) {
 	const uint64_t now = nowNs();
-	if (gSVFrameAtNs && now - gSVFrameAtNs < 1000000000ull) return gSVFrameBytes;
-	SvScanoutInfo r = {};
-	r.version = 2;
-	IOService *f = svFb();
-	const OSSymbol *sym = f ? OSSymbol::withCString("nvScanoutInfo") : nullptr;
-	const IOReturn ret = sym ? f->callPlatformFunction(sym, false, &r, nullptr, nullptr, nullptr) : kIOReturnNotAttached;
-	if (sym) sym->release();
-	if (ret == kIOReturnSuccess && r.width && r.height && r.width <= 16384 && r.height <= 16384) {
-		gSVFrameW = r.width; gSVFrameH = r.height; gSVFramePitch = r.pitch;
-		gSVFrameBytes = (uint64_t)r.width * 4 * r.height;
+	if (!refresh && gSVFrameAtNs && now - gSVFrameAtNs < 1000000000ull) return gSVFrameBytes;
+	// Query every active IntelXeFramebuffer (including IntelXeFramebufferPipe for secondary heads) and take the
+	// smallest connected scan-out frame size so WindowServer display composites for smaller external monitors
+	// (e.g. 2560x1440 next to a 2880x1800 built-in panel) are also treated as full-screen composites by
+	// surfvram_wsfull instead of being adopted into surfvram and clashing with Stage 3 scan-out flips.
+	uint64_t minBytes = 0;
+	uint32_t minW = 0, minH = 0, minPitch = 0;
+	if (const OSSymbol *sym = OSSymbol::withCString("nvScanoutInfo")) {
+		if (OSDictionary *m = IOService::serviceMatching("IntelXeFramebuffer")) {
+			if (OSIterator *it = IOService::getMatchingServices(m)) {
+				while (IOService *f = OSDynamicCast(IOService, it->getNextObject())) {
+					if (f->isInactive()) continue;
+					SvScanoutInfo r = {};
+					r.version = 2;
+					if (f->callPlatformFunction(sym, false, &r, nullptr, nullptr, nullptr) == kIOReturnSuccess &&
+					    r.width && r.height && r.width <= 16384 && r.height <= 16384) {
+						const uint64_t b = (uint64_t)r.width * 4 * r.height;
+						if (!minBytes || b < minBytes) {
+							minBytes = b; minW = r.width; minH = r.height; minPitch = r.pitch;
+						}
+					}
+				}
+				it->release();
+			}
+			m->release();
+		}
+		sym->release();
+	}
+	if (minBytes) {
+		gSVFrameW = minW; gSVFrameH = minH; gSVFramePitch = minPitch;
+		gSVFrameBytes = minBytes;
 	} else gSVFrameBytes = 0;
 	gSVFrameAtNs = now;
 	return gSVFrameBytes;
@@ -10838,7 +10845,10 @@ static int surfVramIoctl(XeClientState *c, uint32_t request, uint8_t *buf) {
 	// only imports one (debug.intelxe.surfvram_wsfull); the user's flags are left as they were
 	uint32_t flags = v->flags;
 	const bool ws = !strncmp(c->name, "WindowServer", sizeof(c->name));
-	const uint64_t frame = (flags & INTELXE_SURFACE_VRAM_CREATE) ? svFrameBytes() : 0;
+	uint64_t frame = (flags & INTELXE_SURFACE_VRAM_CREATE) ? svFrameBytes(false) : 0;
+	if (ws && (flags & INTELXE_SURFACE_VRAM_CREATE) && v->size >= (640ull * 480 * 4) && (!frame || v->size < frame) &&
+	    (!gSVFrameAtNs || nowNs() - gSVFrameAtNs >= 50000000ull))
+		frame = svFrameBytes(true);
 	const bool big = frame && v->size >= frame;
 	bool stripped = false;
 	if (ws && (flags & INTELXE_SURFACE_VRAM_CREATE)) {
