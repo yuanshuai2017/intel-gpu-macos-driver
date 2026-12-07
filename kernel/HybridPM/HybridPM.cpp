@@ -139,26 +139,47 @@ static bool cpuSupported() {
 }
 
 // ─── HWP request ─────────────────────────────────────────────────────────────────────────────────────────────────
-static uint64_t setRatio(uint64_t ratio, uint64_t a1, uint64_t a2, uint64_t a3) {   // Apple uses only edi
-	const uint64_t r = FunctionCast(setRatio, orgSetRatio)(ratio, a1, a2, a3);
-	if (!enabled || !(rdmsr64(0x770) & 1)) return r;
+static void convertHwpOne(void *) {
+	if (!enabled || !(rdmsr64(0x770) & 1)) return;
+	if (!hwpOn && !autonomous && eppOverride < 0) return;
 	const int cpu = cpuNumber();
-	if (cpu < 0 || cpu >= MaxCpus) return r;
+	if (cpu < 0 || cpu >= MaxCpus) return;
 	if (!coreType[cpu]) coreType[cpu] = (uint8_t)(cpuidEax(0x1A) >> 24);
 	const uint64_t v = rdmsr64(0x774);
-	if (v & (1ULL << 42)) return r;   // package-level control: not used by XCPM on these CPUs
 	uint64_t nv = v;
+	// On laptop SMBIOSes (e.g. MacBookPro16,2 on Lunar Lake), XCPM writes IA32_HWP_REQUEST with bit 42
+	// (Package_Control) set and puts the request in IA32_HWP_REQUEST_PKG (0x772). A single package request
+	// cannot express different P-core and E-core HWP scales/ceilings, and pins all cores to XCPM's shared
+	// desired ratio + EPP 128. Switch this core to per-core HWP control (bit 42 = 0, valid bits 63:59 = 0),
+	// seeding the low 32 bits from 0x772 if needed.
+	if (nv & (1ULL << 42)) {
+		nv &= ~((1ULL << 42) | 0xF800000000000000ULL);
+		if ((nv & 0xFFFFULL) == 0) {
+			uint64_t pkg = 0;
+			if (rdmsrSafe(0x772, pkg)) nv = (nv & ~0xFFFFFFFFULL) | (pkg & 0xFFFFFFFFULL);
+		}
+	}
+	const uint32_t hi = (uint32_t)rdmsr64(0x771) & 0xff;
 	const uint32_t scale = coreType[cpu] == 0x40 ? pScale : coreType[cpu] == 0x20 ? eScale : 0;
 	if (hwpOn && scale) {
 		// max -> the core's highest (the turbo ratio table still applies), desired -> HWP units
-		const uint32_t hi = (uint32_t)rdmsr64(0x771) & 0xff, max = (uint32_t)(v >> 8) & 0xff, des = (uint32_t)(v >> 16) & 0xff;
+		const uint32_t max = (uint32_t)(nv >> 8) & 0xff, des = (uint32_t)(nv >> 16) & 0xff;
 		auto toHwp = [&](uint32_t ratio) { uint32_t p = (ratio * 100000 + scale / 2) / scale; return p > hi ? hi : p; };
 		if (max && hi > max)
 			nv = (nv & ~0xFFFF00ULL) | ((uint64_t)hi << 8) | ((uint64_t)(des ? toHwp(des) : 0) << 16);
+	} else if (hwpOn && hi) {
+		// Clamp non-scaled E-core max (e.g. LNL Skymont hi=35) to hardware highest when XCPM wrote P-core max (45).
+		const uint32_t max = (uint32_t)(nv >> 8) & 0xff;
+		if (max > hi) nv = (nv & ~0xFF00ULL) | ((uint64_t)hi << 8);
 	}
 	if (autonomous) nv &= ~0xFF0000ULL;
 	if (eppOverride >= 0) nv = (nv & ~0xFF000000ULL) | ((uint64_t)(eppOverride > 255 ? 255 : eppOverride) << 24);
 	if (nv != v) wrmsr64(0x774, nv);
+}
+
+static uint64_t setRatio(uint64_t ratio, uint64_t a1, uint64_t a2, uint64_t a3) {   // Apple uses only edi
+	const uint64_t r = FunctionCast(setRatio, orgSetRatio)(ratio, a1, a2, a3);
+	convertHwpOne(nullptr);
 	return r;
 }
 
@@ -175,7 +196,8 @@ static void ensurePciMapped();
 static void apply(thread_call_param_t, thread_call_param_t) {
 	ensurePciMapped();
 	rendezvous(eetOne, eetOff ? (void *)1 : nullptr);
-	enabled = orgSetRatio != 0;   // the request is converted at XCPM's next write on each CPU
+	enabled = orgSetRatio != 0;   // convert immediately on every CPU and on every subsequent XCPM write
+	if (enabled) rendezvous(convertHwpOne, nullptr);
 	applied = 1;
 	snprintf(why, sizeof(why), "on (model 0x%02X)", cpuModel);
 	SYSLOG("hpm", "on: route %d, hwp %d, autonomous %d, epp %d, eet_off %d", route, hwpOn, autonomous, eppOverride, (int)((rdmsrOrZero(0x1FC) >> 19) & 1));
@@ -459,12 +481,29 @@ static int eetHandler SYSCTL_HANDLER_ARGS {
 	return 0;
 }
 
+static int hwpKnobHandler SYSCTL_HANDLER_ARGS {
+	int *dst = static_cast<int *>(arg1);
+	int v = *dst;
+	int err = SYSCTL_OUT(req, &v, sizeof(v));
+	if (err || !req->newptr) return err;
+	if ((err = SYSCTL_IN(req, &v, sizeof(v)))) return err;
+	if (dst == &eppOverride) {
+		if (v < -1) v = -1;
+		else if (v > 255) v = 255;
+		*dst = v;
+	} else {
+		*dst = v != 0;
+	}
+	if (applied && enabled) rendezvous(convertHwpOne, nullptr);
+	return 0;
+}
+
 SYSCTL_NODE(_debug, OID_AUTO, hybridpm, CTLFLAG_RW, 0, "HybridPM");
 SYSCTL_PROC(_debug_hybridpm, OID_AUTO, state, CTLTYPE_OPAQUE | CTLFLAG_RD | CTLFLAG_ANYBODY, nullptr, 0, stateHandler, "S", "MSR sample");
 SYSCTL_PROC(_debug_hybridpm, OID_AUTO, limits, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_ANYBODY, nullptr, 0, limitsHandler, "A", "read-only RAPL/PL4/MMIO power limit diagnostics");
-SYSCTL_INT(_debug_hybridpm, OID_AUTO, hwp, CTLFLAG_RW, &hwpOn, 0, "convert XCPM ratios to HWP units (P-cores; on Arrow Lake E-cores too)");
-SYSCTL_INT(_debug_hybridpm, OID_AUTO, autonomous, CTLFLAG_RW, &autonomous, 0, "1 = desired 0, the hardware picks the clock");
-SYSCTL_INT(_debug_hybridpm, OID_AUTO, epp, CTLFLAG_RW, &eppOverride, 0, "EPP override, -1 keeps XCPM's");
+SYSCTL_PROC(_debug_hybridpm, OID_AUTO, hwp, CTLTYPE_INT | CTLFLAG_RW, &hwpOn, 0, hwpKnobHandler, "I", "convert XCPM ratios to HWP units (P-cores; on Arrow Lake E-cores too)");
+SYSCTL_PROC(_debug_hybridpm, OID_AUTO, autonomous, CTLTYPE_INT | CTLFLAG_RW, &autonomous, 0, hwpKnobHandler, "I", "1 = desired 0, the hardware picks the clock");
+SYSCTL_PROC(_debug_hybridpm, OID_AUTO, epp, CTLTYPE_INT | CTLFLAG_RW, &eppOverride, 0, hwpKnobHandler, "I", "EPP override, -1 keeps XCPM's");
 SYSCTL_PROC(_debug_hybridpm, OID_AUTO, eet_off, CTLTYPE_INT | CTLFLAG_RW, nullptr, 0, eetHandler, "I", "1 = energy-efficient turbo off");
 SYSCTL_PROC(_debug_hybridpm, OID_AUTO, pl1_mw, CTLTYPE_INT | CTLFLAG_RW, nullptr, 0, pl1Handler, "I", "optional PL1 mW override (0=untouched, 8000-28000)");
 SYSCTL_PROC(_debug_hybridpm, OID_AUTO, pl2_mw, CTLTYPE_INT | CTLFLAG_RW, nullptr, 0, pl2Handler, "I", "optional PL2 mW override (0=untouched, 15000-37000)");
@@ -529,9 +568,10 @@ PluginConfiguration ADDPR(config) {
 	KernelVersion::Tahoe,
 	[]() {
 		int v;
+		bool eppSet = false;
 		if (PE_parse_boot_argn("hpmhwp", &v, sizeof(v))) hwpOn = v != 0;
 		if (PE_parse_boot_argn("hpmauto", &v, sizeof(v))) autonomous = v != 0;
-		if (PE_parse_boot_argn("hpmepp", &v, sizeof(v)) && v >= -1 && v <= 255) eppOverride = v;
+		if (PE_parse_boot_argn("hpmepp", &v, sizeof(v)) && v >= -1 && v <= 255) { eppOverride = v; eppSet = true; }
 		if (PE_parse_boot_argn("hpmeet", &v, sizeof(v))) eetOff = v != 0;
 		sysctl_register_oid(&sysctl__debug_hybridpm);
 		sysctl_register_oid(&sysctl__debug_hybridpm_route);
@@ -541,6 +581,9 @@ PluginConfiguration ADDPR(config) {
 			SYSLOG("hpm", "off: %s", why);
 			return;
 		}
+		// Power-constrained mobile Lunar Lake (e.g. 12 W fanless): EPP 0 keeps lightly-loaded cores at high V/f
+		// and starves active P-cores of package power; EPP 64 gives +470 MHz burst at lower package power.
+		if (cpuModel == 0xBD && !eppSet) eppOverride = 64;
 		sysctl_register_oid(&sysctl__debug_hybridpm_state);
 		sysctl_register_oid(&sysctl__debug_hybridpm_limits);
 		lilu.onPatcherLoadForce([](void *, KernelPatcher &patcher) { processKernel(patcher); });

@@ -1075,6 +1075,9 @@ bool IntelXe::start(IOService *provider) {
 	}
 	gSlpcMin = nvSlpcMin > 0 ? nvSlpcMin : (xePlatformSlpcMinPrimary(plat) ? 1200 : 0);   // BMG_MIN_FREQ on BMG only; LNL uses RPn
 	gXePlat = plat;
+	if (!xePlatformHasVram(plat)) gTlbInring = 2;   // LNL: wait for TLB invalidations in-ring (MI_SEMAPHORE_WAIT) to keep direct submission
+	int ti = gTlbInring;
+	if (intelxeBootArg("IntelXe", "intelxe_tlb_inring", &ti, sizeof(ti)) && ti >= 0 && ti <= 2) gTlbInring = ti;
 	gXePlatId = id;
 	{
 		// The same line as a registry property ("IntelXePlatform"): the log of a boot does not keep a message this early
