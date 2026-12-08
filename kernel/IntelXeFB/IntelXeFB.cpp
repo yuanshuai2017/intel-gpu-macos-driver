@@ -999,6 +999,8 @@ private:
 			(void)psrSet(restorePsr);
 		}
 		FBLOG("display %s (psr=%d)", off ? "asleep: plane off" : "awake: plane on", fPsrMode);
+		if (!off && fPipeBAllowed && fPipeB < 0 && fPipeBWanted && fPipeBCall && !fSysSuspended && !fStopping)
+			thread_call_enter(fPipeBCall);   // deferred during DarkWake: relight Pipe B now that display woke
 		// DPMS (debug.intelxefb_dpms=1): asleep also takes the output down -- transcoder, DDI, PLL off, the sink in D3 -- as
 		// Linux's crtc disable does; the wake is a full modeset at the same mode (dpmsWake). Off by default until tested.
 		if (off && gDpms && fAux && !fIsLnl) {
@@ -1672,10 +1674,13 @@ public:
 		thread_call_enter_delayed(fPmGuardCall, d);
 	}
 	void pmGuard() {
-		if (fStopping || !gPmGuard || !opened || pagingState || fPowerOrd == 0) return;
-		const IOReturn r = familyWake("guard: pagingState still off 5 s after the resume", fPmGuardSleeps);
-		if (r == kIOReturnSuccess) fPmGuardHits++;
-		FBLOG("pm guard: 0x%x%s", r, r == kIOReturnSuccess ? " -- IOGraphics' wake did not reach this framebuffer (report this)" : "");
+		if (fStopping || !gPmGuard) return;
+		if (opened && !pagingState && fPowerOrd != 0) {
+			const IOReturn r = familyWake("guard: pagingState still off 5 s after the resume", fPmGuardSleeps);
+			if (r == kIOReturnSuccess) fPmGuardHits++;
+			FBLOG("pm guard: 0x%x%s", r, r == kIOReturnSuccess ? " -- IOGraphics' wake did not reach this framebuffer (report this)" : "");
+		}
+		pipeBPmGuardCheck();
 	}
 	// debug.intelxefb_pm=2: IOGraphics' system-sleep step for this framebuffer, then a power cycle through 0 driven by
 	// IOGraphics' own power work, without a system sleep (pmTest).
@@ -1982,6 +1987,7 @@ private:
 	void pipeBPublishOffline();
 	void pipeBDisconnected(const char *why);
 	void pipeBStopSecond();
+	void pipeBPmGuardCheck();
 	IOLock *fPipeBLock = nullptr;      // connScan / pipeBOn / pipeBOff: the hotplug work and the sysctl, one at a time
 	struct AuxCtx { IntelXeFramebuffer *fb; uint32_t ctl; };
 	static int dpcdAtThunk(void *ctx, uint32_t addr, uint8_t *buf, uint32_t len, bool write) {
@@ -2003,6 +2009,7 @@ public:
 	void pipeBCursorSetSpace(uint32_t spaceW, uint32_t spaceH);
 	bool pipeBHasIrq() const { return fIrqOn && fPipeBIrqOn && fPipeB >= 0; }
 	uint32_t pipeBFrame() const { return fPipeB >= 0 && fRegs ? rd(FRMCOUNT(fPipeB)) : 0; }
+	bool sysSuspended() const { return fSysSuspended; }
 	IOReturn connectFlags(IOIndex, IODisplayModeID mode, IOOptionBits *flags) override {
 		if (flags) *flags = kDisplayModeValidFlag | kDisplayModeSafeFlag | (mode == 1 ? kDisplayModeDefaultFlag : 0);
 		return kIOReturnSuccess;
@@ -4203,6 +4210,8 @@ void IntelXeFramebuffer::coreUninitLnl()
 	wr(intelxedmc::kGen9ClkgateDis0, cg | intelxedmc::kMtlPipedmcGatingDisA | intelxedmc::kMtlPipedmcGatingDisB);
 	(void)intelxedmc::emitDisableEvents([this](uint32_t reg, uint32_t val) { wr(reg, val); });
 	wr(intelxedmc::kGen9ClkgateDis0, cg);
+	// 2b. Ensure no inactive TC port still holds TC_PHY_OWNERSHIP / TCSS_POWER_REQUEST before entering DC9
+	lnlTcSanitizeLocked();
 	// 3. Disable PW_A (and any leftover PW_D/C/B/2)
 	static constexpr uint32_t kDisablePwOrder[5] = {
 		intelxedmc::kPwIdxPwD, intelxedmc::kPwIdxPwC, intelxedmc::kPwIdxPwB, intelxedmc::kPwIdxPw2, intelxedmc::kPwIdxPwA
@@ -4340,13 +4349,17 @@ void IntelXeFramebuffer::powerEvent(uint32_t event)
 		if (event == 1) {
 			fSuspends++;
 			if (fPmGuardCall) thread_call_cancel(fPmGuardCall);
+			if (fPipeBCall) thread_call_cancel(fPipeBCall);
 			int activePsr = 0;
 			int savedDc = 0;
 			dispLock();
 			fSysSuspended = true;
 			abortPend();
 			if (fVrrOn) vrrDisableLocked("system sleep");
-			savedDc = fDcState;
+			// Preserve DC5/DC6 target even if Pipe B paused it into fPipeBSavedDc, and clear fPipeBSavedDc
+			// so pipeBOff -> pipeBGlobalsBack does NOT re-enable DC6 right before coreSaveLnl() / kPowerDown.
+			savedDc = fDcState ? fDcState : fPipeBSavedDc;
+			fPipeBSavedDc = 0;
 			activePsr = fPsrSleepOnly ? 0 : (fPsrMode ? fPsrMode : (fPsrBeforeBlank ? fPsrBeforeBlank : 0));
 			// Temporarily wake DC5/DC6 & PSR1 before reading/writing Pipe A colour, cursor and IRQ registers.
 			if (savedDc > 0 && fDmcAllowed) {
@@ -4418,6 +4431,7 @@ void IntelXeFramebuffer::powerEvent(uint32_t event)
 	if (event == 1) {
 		fSuspends++;
 		if (fPmGuardCall) thread_call_cancel(fPmGuardCall);   // a guard from the last resume must not act during this sleep
+		if (fPipeBCall) thread_call_cancel(fPipeBCall);
 		dispLock();
 		fSysSuspended = true;
 		abortPend();
@@ -4535,8 +4549,12 @@ void IntelXeFramebuffer::resumeDisplayLnl()
 		dispUnlock();
 		cursorPark(false);
 		(void)irqRegister(true);
+		dispLock();
+		lnlTcSanitizeLocked();
+		dispUnlock();
 		if (r == 0 && restorePsr > 0) (void)psrSet(restorePsr);
-		FBLOG("LNL DC9 resume: modeset=%d (blank=%d, dmc=%d, dc=%d, psr=%d)", r, (int)fBlanked, (int)fDmcLoaded, fDcState, fPsrMode);
+		FBLOG("LNL DC9 resume: modeset=%d (blank=%d, dmc=%d, dc=%d, psr=%d, pipeBWanted=%d)",
+		      r, (int)fBlanked, (int)fDmcLoaded, fDcState, fPsrMode, (int)fPipeBWanted);
 		pmGuardArm();
 		if (fPipeBAllowed && fPipeBCall) { uint64_t d; clock_interval_to_deadline(1000, kMillisecondScale, &d); thread_call_enter_delayed(fPipeBCall, d); }
 		return;
@@ -4587,8 +4605,12 @@ void IntelXeFramebuffer::resumeDisplayLnl()
 	dispUnlock();
 	cursorPark(false);
 	(void)irqRegister(true);
+	dispLock();
+	lnlTcSanitizeLocked();
+	dispUnlock();
 	if (restorePsr > 0) (void)psrSet(restorePsr);
-	FBLOG("LNL resume: display ready (blank=%d, dmc=%d, dc=%d, psr=%d)", (int)fBlanked, (int)fDmcLoaded, fDcState, fPsrMode);
+	FBLOG("LNL resume: display ready (blank=%d, dmc=%d, dc=%d, psr=%d, pipeBWanted=%d)",
+	      (int)fBlanked, (int)fDmcLoaded, fDcState, fPsrMode, (int)fPipeBWanted);
 	pmGuardArm();
 	if (fPipeBAllowed && fPipeBCall) { uint64_t d; clock_interval_to_deadline(1000, kMillisecondScale, &d); thread_call_enter_delayed(fPipeBCall, d); }
 }
@@ -5609,6 +5631,9 @@ class IntelXeFramebufferPipe : public IntelXeFramebuffer {
 	thread_call_t bVblTimer = nullptr;
 	uint32_t bLastFrame = 0;
 	volatile uint32_t bPowerOrd = 2;
+	volatile SInt32 bEvWillSleep[2] = {}, bEvDidWake[2] = {};
+	IONotifier *bPmTap = nullptr;
+	IOCommandGate *bSysGate = nullptr, *bFcGate = nullptr;
 	uint64_t bFrameUs() const { return (bT.clock && bT.htotal && bT.vtotal) ? (uint64_t)bT.htotal * bT.vtotal * 1000ull / bT.clock : 16667; }
 	uint32_t bRefresh16() const { return (bT.htotal && bT.vtotal) ? (uint32_t)(((uint64_t)bT.clock * 1000 << 16) / ((uint64_t)bT.htotal * bT.vtotal)) : 60u << 16; }
 	// Fallback timer: when Pipe B hardware VBLANK IRQ is active, pipeBVblWork() delivers exact hardware vblanks and
@@ -5616,6 +5641,11 @@ class IntelXeFramebufferPipe : public IntelXeFramebuffer {
 	static void bVblFire(thread_call_param_t p0, thread_call_param_t) {
 		IntelXeFramebufferPipe *me = (IntelXeFramebufferPipe *)p0;
 		if (me->bStopping) return;
+		if (me->bOwner && me->bOwner->sysSuspended()) {
+			uint64_t d; clock_interval_to_deadline(100000u, kMicrosecondScale, &d);
+			if (!me->bStopping) thread_call_enter_delayed(me->bVblTimer, d);
+			return;
+		}
 		const bool hwIrq = me->bOwner && me->bOwner->pipeBHasIrq();
 		if (!hwIrq || !me->bConnected) {
 			const uint32_t f = me->bOwner ? me->bOwner->pipeBFrame() : 0;
@@ -5629,7 +5659,56 @@ class IntelXeFramebufferPipe : public IntelXeFramebuffer {
 		clock_interval_to_deadline(us, kMicrosecondScale, &d);
 		if (!me->bStopping) thread_call_enter_delayed(me->bVblTimer, d);
 	}
-	// IONDRVFramebuffer::ndrvSetPowerState's order, as the first framebuffer's powerApply (without its recovery paths)
+	static IOReturn bPmTapFn(OSObject *self, void *, IOFramebuffer *, IOIndex event, void *info) {
+		IntelXeFramebufferPipe *me = OSDynamicCast(IntelXeFramebufferPipe, self);
+		if (!me) return kIOReturnSuccess;
+		const int i = info ? 1 : 0;
+		if (event == kIOFBNotifyWillSleep) OSIncrementAtomic(&me->bEvWillSleep[i]);
+		else if (event == kIOFBNotifyDidWake) OSIncrementAtomic(&me->bEvDidWake[i]);
+		return kIOReturnSuccess;
+	}
+	typedef void (*BGatedFn)(IntelXeFramebufferPipe *, intptr_t);
+	static IOReturn bGatedFc(OSObject *owner, void *fn, void *arg, void *, void *) {
+		((BGatedFn)fn)((IntelXeFramebufferPipe *)owner, (intptr_t)arg);
+		return kIOReturnSuccess;
+	}
+	static IOReturn bGatedSys(OSObject *owner, void *fn, void *arg, void *, void *) {
+		IntelXeFramebufferPipe *me = (IntelXeFramebufferPipe *)owner;
+		return me->bFcGate->attemptAction(&IntelXeFramebufferPipe::bGatedFc, fn, arg);
+	}
+	IOReturn bWithGates(BGatedFn fn, intptr_t arg, const char *why) {
+		if (!bSysGate || !bFcGate) return kIOReturnNotReady;
+		IOReturn r = kIOReturnCannotLock;
+		for (int t = 0; t < 200; t++) {
+			r = bSysGate->attemptAction(&IntelXeFramebufferPipe::bGatedSys, (void *)fn, (void *)arg);
+			if (r != kIOReturnCannotLock) break;
+			IOSleep(10);
+		}
+		if (r == kIOReturnCannotLock) { FBLOG("second framebuffer: pm %s: gates busy 2 s", why); r = kIOReturnBusy; }
+		return r;
+	}
+	struct BWakeReq { const char *why; IOReturn result; };
+	static void bFamilyWakeGated(IntelXeFramebufferPipe *me, intptr_t arg) {
+		BWakeReq *q = (BWakeReq *)arg;
+		if (me->pagingState) { q->result = kIOReturnNoResources; return; }
+		if (me->bPowerOrd == 0) { q->result = kIOReturnNotReady; return; }
+		SInt32 owed = me->bEvWillSleep[0] - me->bEvDidWake[0];
+		if (owed < 0) owed = 0; if (owed > 16) owed = 16;
+		(void)me->deliverFramebufferNotification(kIOFBNotifyDidWake, (void *) true);
+		for (SInt32 i = 0; i < owed; i++) (void)me->deliverFramebufferNotification(kIOFBNotifyDidWake, (void *) false);
+		if (me->bPowerOrd == 2) (void)me->deliverFramebufferNotification(kIOFBNotifyDidPowerOn, (void *) false);
+		me->pagingState = true;
+		me->bFcGate->commandWakeup(&me->fServerConnect, false);
+		FBLOG("second framebuffer: pm %s: DidWake fallback (%d x false%s), pagingState restored",
+		      q->why, (int)owed, me->bPowerOrd == 2 ? ", DidPowerOn" : "");
+		q->result = kIOReturnSuccess;
+	}
+	IOReturn bFamilyWake(const char *why) {
+		BWakeReq q = { why, kIOReturnError };
+		IOReturn r = bWithGates(&IntelXeFramebufferPipe::bFamilyWakeGated, (intptr_t)&q, why);
+		return r ? r : q.result;
+	}
+	// IONDRVFramebuffer::ndrvSetPowerState's order, with the same pagingState wake recovery as head 0
 	void bPowerApply(uint32_t to, bool family) {
 		if (to > 2) to = 2;
 		const uint32_t from = bPowerOrd;
@@ -5639,12 +5718,17 @@ class IntelXeFramebufferPipe : public IntelXeFramebuffer {
 		else if (to == 2) { if (family) handleEvent(kIOFBNotifyWillPowerOn); post = kIOFBNotifyDidPowerOn; }
 		if (to == 0 && family) handleEvent(kIOFBNotifyWillSleep, (void *) true);
 		bPowerOrd = to;
-		if (from == 0 && family) handleEvent(kIOFBNotifyDidWake, (void *) true);
+		bool fellBack = false;
+		if (from == 0 && family) {
+			handleEvent(kIOFBNotifyDidWake, (void *) true);
+			if (!pagingState) { fellBack = true; (void)bFamilyWake("power state left sleep, handleEvent did not act"); }
+		}
 		if (post) {
 			if (family) handleEvent(post);
 			if (post == kIOFBNotifyDidPowerOn && bOwner) bOwner->pipeBBlank(false);
 		}
-		FBLOG("second framebuffer: power %u -> %u%s", from, to, family ? "" : " (before WindowServer's open)");
+		FBLOG("second framebuffer: power %u -> %u%s%s", from, to, family ? "" : " (before WindowServer's open)",
+		      fellBack ? " -- DidWake fallback used" : "");
 	}
 	// NMXAGDC answers IOPresentment's link-configuration and plane-scaler queries for this head from it (as for the
 	// first framebuffer: publishTiming), and NMXAccel bounds a present's wait by the flip wait
@@ -5802,6 +5886,7 @@ public:
 	               uint32_t rb, IOPhysicalAddress phys, IOMemoryMap *map, const uint8_t *edid, uint32_t edidLen) {
 		const uint32_t len = edidLen <= kEdidMax ? edidLen : 0;
 		const bool changed = !intelxeplan::sameTiming(t, bT) || rb != bRB || phys != bPhys || len != bEdidLen || (len && bcmp(edid, bEdid, len));
+		const bool keepLiveState = bConnected && !changed;
 		bOwner = owner; bPipe = pipe; bT = t; bRB = rb; bPhys = phys;
 		if (modes && numModes > 0) {
 			bNumModes = numModes < kMaxBModes ? numModes : kMaxBModes;
@@ -5809,10 +5894,12 @@ public:
 		} else {
 			bModes[0] = t; bNumModes = 1;
 		}
-		bMode = intelxeplan::kSecondModeSink;
-		bNumProg = 0; bProgRejects = 0; bProgAccepts = 0;
-		bCurSpaceW = t.hdisplay; bCurSpaceH = t.vdisplay;
-		if (bOwner) bOwner->pipeBCursorSetSpace(bCurSpaceW, bCurSpaceH);
+		if (!keepLiveState) {
+			bMode = intelxeplan::kSecondModeSink;
+			bNumProg = 0; bProgRejects = 0; bProgAccepts = 0;
+			bCurSpaceW = t.hdisplay; bCurSpaceH = t.vdisplay;
+		}
+		if (bOwner) bOwner->pipeBCursorSetSpace(bCurSpaceW ? bCurSpaceW : t.hdisplay, bCurSpaceH ? bCurSpaceH : t.vdisplay);
 		if (map != bMap) { if (map) map->retain(); OSSafeReleaseNULL(bMap); bMap = map; }
 		bEdidLen = len;
 		if (bEdidLen) bcopy(edid, bEdid, bEdidLen);
@@ -5841,6 +5928,17 @@ public:
 		if (bConnect.proc) bConnect.proc(bConnect.target, bConnect.ref);
 	}
 	bool connected() const { return bConnected; }
+	uint32_t powerOrd() const { return bPowerOrd; }
+	bool isOpened() const { return opened; }
+	bool sameSinkEdid(const uint8_t *edid, uint32_t len) const {
+		return len > 0 && len == bEdidLen && bcmp(edid, bEdid, len) == 0;
+	}
+	const intelxeplan::Timing &currentTiming() const { return bT; }
+	void pmGuardCheck() {
+		if (bStopping || !opened || pagingState || bPowerOrd == 0) return;
+		const IOReturn r = bFamilyWake("guard: pagingState still off 5 s after resume");
+		FBLOG("second framebuffer: pm guard: 0x%x", r);
+	}
 	void bVblNotify() {
 		if (bStopping || !bConnected) return;
 		bLastFrame = bOwner ? bOwner->pipeBFrame() : bLastFrame + 1;
@@ -5856,6 +5954,15 @@ public:
 		if (bOwner->pipeBSlotsOk()) setProperty("IntelXeFBScanoutVersion", 4ull, 32);
 		bPublishScalerInfo();
 		if (!IOFramebuffer::start(provider)) return false;   // registers the service
+		if (IOWorkLoop *sys = getGraphicsSystemWorkLoop()) {
+			bSysGate = IOCommandGate::commandGate(this);
+			if (bSysGate && sys->addEventSource(bSysGate) != kIOReturnSuccess) OSSafeReleaseNULL(bSysGate);
+		}
+		if (IOWorkLoop *fc = getControllerWorkLoop()) {
+			bFcGate = IOCommandGate::commandGate(this);
+			if (bFcGate && fc->addEventSource(bFcGate) != kIOReturnSuccess) OSSafeReleaseNULL(bFcGate);
+		}
+		bPmTap = addFramebufferNotification(&IntelXeFramebufferPipe::bPmTapFn, this, nullptr);
 		bVblTimer = thread_call_allocate(bVblFire, this);
 		if (bVblTimer) { uint64_t d; clock_interval_to_deadline((uint32_t)bFrameUs(), kMicrosecondScale, &d); thread_call_enter_delayed(bVblTimer, d); }
 		registerPowerDriver(this, kPowerStates, 3);
@@ -5866,6 +5973,9 @@ public:
 	}
 	void stop(IOService *provider) override {
 		bStopping = true;
+		if (bPmTap) { bPmTap->remove(); bPmTap = nullptr; }
+		if (bSysGate) { if (IOWorkLoop *w = bSysGate->getWorkLoop()) w->removeEventSource(bSysGate); OSSafeReleaseNULL(bSysGate); }
+		if (bFcGate) { if (IOWorkLoop *w = bFcGate->getWorkLoop()) w->removeEventSource(bFcGate); OSSafeReleaseNULL(bFcGate); }
 		if (bVblTimer) { thread_call_cancel(bVblTimer); while (!thread_call_free(bVblTimer)) { thread_call_cancel(bVblTimer); IOSleep(5); } bVblTimer = nullptr; }
 		OSSafeReleaseNULL(bMap);
 		if (bOfflineBuf) { bOfflineBuf->complete(); OSSafeReleaseNULL(bOfflineBuf); bOfflinePhys = 0; bOfflineBytes = 0; }
@@ -6712,7 +6822,7 @@ void IntelXeFramebuffer::pipeBGlobalsBack(int pipeB)
 		fPipeBTcOwned = -1;
 	}
 	(void)pmdemandProgram(v.pmd0, v.pmd1, "second pipe off");
-	if (fIsLnl && fPipeBSavedDc > 0) {
+	if (fIsLnl && fPipeBSavedDc > 0 && !fSysSuspended) {
 		const int restoreDc = fPipeBSavedDc;
 		fPipeBSavedDc = 0;
 		if (fDmcLoaded) (void)dcSetLocked(restoreDc);
@@ -6736,8 +6846,15 @@ int IntelXeFramebuffer::pipeBOn(const char *why)
 	int ci = -1;
 	for (int i = 0; i < kNumPorts && ci < 0; i++) if (!fConn[i].panel && fConn[i].dp && fConn[i].modeOk) ci = i;
 	if (ci < 0) { FBLOG("second pipe: %s: no DP sink with a usable mode", why); return ENODEV; }
-	const Conn &c = fConn[ci];
+	Conn &c = fConn[ci];
 	if (fPipe != 0) { FBLOG("second pipe: the panel is on pipe %c; only a panel on pipe A is handled", 'A' + fPipe); return ENOTSUP; }
+	// If relighting the exact same monitor after system sleep, preserve its pre-sleep native refresh rate (e.g. 120 Hz)
+	if (fSecond && fSecond->connected() && fSecond->sameSinkEdid(c.edid, c.edidLen)) {
+		const intelxeplan::Timing &prev = fSecond->currentTiming();
+		for (int i = 0; i < c.numModes; i++) {
+			if (intelxeplan::sameTiming(c.modes[i], prev)) { c.mode = prev; break; }
+		}
+	}
 	const int pb = 1;
 	const uint32_t w = c.mode.hdisplay, h = c.mode.vdisplay, rb = (w * 4 + 63) & ~63u;
 	if (!pipeBSurface((uint64_t)rb * h)) return ENOMEM;
@@ -6769,6 +6886,8 @@ int IntelXeFramebuffer::pipeBOn(const char *why)
 		n.pipesrc = tr.pipesrc; n.pipeMisc = kPipeMisc; n.pipeChickenSet = kPipeChickenSet; n.transconf = 0;
 		n.linetime = pl->b.linetime; n.msaMisc = kMsaMisc;
 		n.planeCtl = rd(PLANE_CTL(fPipe)) | kEnable;   // linear XRGB8888 (same pixel format as pipe A)
+		if (fSecond && fSecond->isOpened()) fPipeBBlanked = (fSecond->powerOrd() < 2);
+		if (fPipeBBlanked) n.planeCtl &= ~kEnable;
 		if (fIsLnl) n.planeCtl &= ~(7u << 10);         // ensure linear tiling (0) even if Pipe A ever changed
 		n.planeStride = rb / 64; n.planeSize = (h - 1) << 16 | (w - 1); n.planeSurf = fPipeBGgtt; n.planeColorCtl = kPlaneColorCtl;
 		Ddb pbPlaneDdb = pl->b.wm.plane, pbCurDdb = pl->b.wm.cursor;
@@ -6846,9 +6965,12 @@ int IntelXeFramebuffer::pipeBOn(const char *why)
 			fPipeB = pb; fPipeBConn = ci;
 			fPipeBCurDdb = pbCurDdb.start; fPipeBCurDdbBlocks = pbCurDdb.size();
 			fPipeBCurWm = false; fPipeBCurCtl = 0;
-			if (fPipeBCurReady) pipeBCursorWritePtes();
+			if (fPipeBCurReady) {
+				pipeBCursorWritePtes();
+				if (fPipeBCurHave) { IOLockLock(fPipeBCurImgLock); pipeBCursorRender(); IOLockUnlock(fPipeBCurImgLock); }
+			}
 			pipeBIrqSet(pb, true);
-			pipeBCursorPark(false);
+			pipeBCursorPark(fPipeBBlanked);
 		} else {
 			pipeBGlobalsBack(pb);
 			err = EIO;
@@ -7051,20 +7173,26 @@ void IntelXeFramebuffer::pipeBStopSecond()
 	OSSafeReleaseNULL(fSecond);
 }
 
+void IntelXeFramebuffer::pipeBPmGuardCheck()
+{
+	if (fSecond) fSecond->pmGuardCheck();
+}
+
 // the second framebuffer's display sleep: plane 1 of the second pipe off/on (pipe, link and PLL stay up)
 void IntelXeFramebuffer::pipeBBlank(bool off)
 {
-	if (!fRegs || fPipeB < 0) return;
 	dispLock();
 	fPipeBBlanked = off;
-	if (fPipeB >= 0) {
+	if (fRegs && fPipeB >= 0) {
 		const uint32_t ctl = rd(PLANE_CTL(fPipeB));
 		wr(PLANE_CTL(fPipeB), off ? ctl & ~kEnable : ctl | kEnable);
 		wr(PLANE_SURF(fPipeB), rd(PLANE_SURF(fPipeB)));
+		pipeBCursorPark(off);
+		if (off) pipeBFlipAbort();
 	}
-	pipeBCursorPark(off);
-	if (off) pipeBFlipAbort();
 	dispUnlock();
+	if (!off && fPipeBAllowed && fPipeB < 0 && fPipeBWanted && fPipeBCall && !fSysSuspended && !fStopping)
+		thread_call_enter(fPipeBCall);   // deferred during DarkWake: relight Pipe B now that Head 1 woke
 }
 
 // Pipe B hardware cursor (256x256 ARGB, GGTT kPipeBCurGgtt = 0xDC000000): eliminates full-screen software-cursor
@@ -7483,8 +7611,15 @@ void IntelXeFramebuffer::pipeBWork()
 {
 	if (fStopping || !fPipeBAllowed || fPipe < 0 || fSysSuspended || !fPipeBLock) return;
 	IOSleep(500);   // a sink's AUX after its hotplug pulse (replugFire waits as long)
-	if (fStopping) return;
+	if (fStopping || fSysSuspended) return;
 	IOLockLock(fPipeBLock);
+	if (fStopping || fSysSuspended) { IOLockUnlock(fPipeBLock); return; }
+	// During DarkWake (internal panel blanked and Head 1 not in power state 2), do not light Pipe B or tear
+	// down its pre-sleep connected state; blank(false) / pipeBBlank(false) will kick fPipeBCall on real wake.
+	if (fPipeB < 0 && fBlanked && (!fSecond || !fSecond->connected() || fSecond->powerOrd() < 2)) {
+		IOLockUnlock(fPipeBLock);
+		return;
+	}
 	connScan();
 	if (fPipeB >= 0) {
 		const Conn &c = fConn[fPipeBConn];
@@ -7492,10 +7627,39 @@ void IntelXeFramebuffer::pipeBWork()
 		(void)pipeBOff("sink gone");
 		fPipeBWanted = false;
 	}
-	bool any = false;
-	for (int i = 0; i < intelxeplan::kNumPorts; i++) if (!fConn[i].panel && fConn[i].dp && fConn[i].modeOk) any = true;
-	if (any) { fPipeBResult = pipeBOn(fPipeBWanted ? "after the wake" : "sink found"); fPipeBWanted = fPipeBResult == 0; }
-	else if (fPipeBWanted) { FBLOG("second pipe: the sink is gone after the wake"); fPipeBWanted = false; }
+	auto hasSink = [this]() {
+		for (int i = 0; i < intelxeplan::kNumPorts; i++) if (!fConn[i].panel && fConn[i].dp && fConn[i].modeOk) return true;
+		return false;
+	};
+	bool any = hasSink();
+	// After S0ix wake, a Type-C dock may take ~1-2 s longer to finish USB-PD / DP Alt Mode renegotiation: retry once.
+	if (!any && fPipeBWanted && fIsLnl) {
+		IOLockUnlock(fPipeBLock);
+		IOSleep(1000);
+		if (fStopping || fSysSuspended) return;
+		IOLockLock(fPipeBLock);
+		if (fStopping || fSysSuspended || fPipeB >= 0) { IOLockUnlock(fPipeBLock); return; }
+		connScan();
+		any = hasSink();
+	}
+	if (any) {
+		const bool waking = fPipeBWanted;
+		fPipeBResult = pipeBOn(waking ? "after the wake" : "sink found");
+		if (fPipeBResult && waking && fIsLnl && !fStopping && !fSysSuspended) {
+			FBLOG("second pipe: wake bringup failed (%d), retrying once after 500 ms", fPipeBResult);
+			IOLockUnlock(fPipeBLock);
+			IOSleep(500);
+			if (fStopping || fSysSuspended) return;
+			IOLockLock(fPipeBLock);
+			if (fStopping || fSysSuspended || fPipeB >= 0) { IOLockUnlock(fPipeBLock); return; }
+			connScan();
+			if (hasSink()) fPipeBResult = pipeBOn("after the wake (retry)");
+		}
+		fPipeBWanted = fPipeBResult == 0;
+	} else if (fPipeBWanted) {
+		FBLOG("second pipe: the sink is gone after the wake");
+		fPipeBWanted = false;
+	}
 	pipeBDisconnected(any ? "the pipe did not light" : "no sink");   // still connected from before a sleep, but nothing lit
 	IOLockUnlock(fPipeBLock);
 }
