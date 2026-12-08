@@ -214,47 +214,67 @@ def select_looks():
     # 16:10 panels (e.g. 2880x1800, 2560x1600, 1920x1200)
     if abs(nw * 10 - nh * 16) <= 32:
         cands = [(2048, 1280), (1920, 1200), (1800, 1124), (1680, 1050), (1440, 900), (1280, 800), (1024, 640)]
-        min_lw = 1280 if nw >= 2560 else 960
+        max_lw = nw if nw < 2560 else nw - 1
         for lw, lh in cands:
-            if lw >= min_lw and 2 * lw <= max_w and 2 * lh <= max_h and lw < nw:
+            if 1024 <= lw <= max_lw and lh >= 640 and 2 * lw <= max_w and 2 * lh <= max_h:
                 looks.append((lw, lh))
         if kind == "internal" and nw >= 2560:
-            def_lw = 1440
+            def_lw = (nw // 2) & ~1
         elif nw >= 2560:
-            def_lw = 1680
+            def_lw = 1680 if 2 * 1680 <= max_w else ((nw // 2) & ~1)
         else:
-            def_lw = 1280
-    # 16:9 panels (4K 3840x2160, QHD 2560x1440, FHD 1920x1080)
+            def_lw = nw if 2 * nw <= max_w else 1440
+    # 16:9 panels (5K 5120x2880, 4K 3840x2160, QHD 2560x1440, FHD 1920x1080)
     elif abs(nw * 9 - nh * 16) <= 32:
-        cands = [(2560, 1440), (2304, 1296), (2048, 1152), (1920, 1080), (1706, 960),
-                 (1600, 900), (1440, 810), (1280, 720), (1024, 576), (960, 540)]
-        min_lw = 1280 if nw >= 2560 else 960
-        max_lw = 2048 if nw == 2560 else nw - 1
-        for lw, lh in cands:
-            if min_lw <= lw <= max_lw and 2 * lw <= max_w and 2 * lh <= max_h and lw < nw:
-                looks.append((lw, lh))
-        if nw >= 3840:
-            def_lw = 1920
-        elif nw >= 2560:
-            def_lw = 1920
+        if nw < 2560:
+            # 1080p / FHD panels: MPDisplay::bucketizeDisplayModes uses step = 1080/6 = 180px down to
+            # minHeight = 640px. Choosing 1920x1080 -> 1706x960 -> 1440x810 -> 1152x648 (plus 1280x720
+            # in "Show all resolutions") avoids the 1080->900->720->540(<640) 3-bucket trap, guaranteeing
+            # >=4 pure 2x HiDPI buckets across all 13"-32" 1080p screens so _hqModesForChiclets=1 and
+            # DisplaysExt unlocks Apple's native "Larger Text ... More Space" Retina chiclet UI!
+            cands = [(1920, 1080), (1706, 960), (1440, 810), (1280, 720), (1152, 648)]
+            for lw, lh in cands:
+                if lw <= nw and lh >= 640 and 2 * lw <= max_w and 2 * lh <= max_h:
+                    looks.append((lw, lh))
+            def_lw = nw if (2 * nw <= max_w and 2 * nh <= max_h) else 1706
         else:
-            def_lw = 1280
-    # 21:9 ultrawide (3440x1440, 2560x1080)
-    elif nw * 10 > nh * 22:
-        for num, den in ((4, 5), (3, 4), (2, 3), (5, 8), (1, 2)):
-            lw = (nw * num // den) & ~1
-            lh = (nh * num // den) & ~1
-            if lw >= 640 and lh >= 400 and 2 * lw <= max_w and 2 * lh <= max_h and (lw, lh) not in looks:
-                looks.append((lw, lh))
-        def_lw = (nw * 3 // 4) & ~1
-    # Generic aspect ratio (3:2, 4:3, etc.)
+            cands = [(2560, 1440), (2304, 1296), (2048, 1152), (1920, 1080), (1706, 960),
+                     (1600, 900), (1440, 810), (1280, 720)]
+            max_lw = 2048 if nw == 2560 else nw - 1
+            for lw, lh in cands:
+                if 1280 <= lw <= max_lw and 2 * lw <= max_w and 2 * lh <= max_h and lw < nw:
+                    looks.append((lw, lh))
+            def_lw = 1920
+    # 21:9 ultrawide (3840x1600, 3440x1440, 2560x1080) and generic ratios (3:2 3000x2000 / 2160x1440, 4:3, etc.)
     else:
-        for num, den in ((4, 5), (3, 4), (2, 3), (5, 8), (1, 2)):
-            lw = (nw * num // den) & ~1
-            lh = (nh * num // den) & ~1
+        top_lw = min((nw - 2) if nw >= 2560 else nw, max_w // 2)
+        top_lh = int(round(top_lw * nh / float(nw))) & ~1
+        if 2 * top_lh > max_h:
+            top_lh = (max_h // 2) & ~1
+            top_lw = int(round(top_lh * nw / float(nh))) & ~1
+        min_lh = 648 if nh >= 1080 else 480
+        # Spread 5-6 even steps from top_lh down to min_lh so bucketizeDisplayModes finds >=4 2x buckets
+        for frac in (1.00, 0.89, 0.78, 0.67, 0.56, 0.50):
+            lh = int(round(min_lh + (top_lh - min_lh) * (frac - 0.50) / 0.50)) & ~1
+            if lh < min_lh:
+                lh = min_lh
+            lw = int(round(lh * nw / float(nh))) & ~1
             if lw >= 640 and lh >= 400 and 2 * lw <= max_w and 2 * lh <= max_h and (lw, lh) not in looks:
                 looks.append((lw, lh))
-        def_lw = (nw * 2 // 3) & ~1
+        # Ensure exact 1/2 native Retina mode (nw/2 x nh/2) is included when >= 640px tall
+        half_w, half_h = (nw // 2) & ~1, (nh // 2) & ~1
+        if half_h >= 640 and 2 * half_w <= max_w and 2 * half_h <= max_h:
+            if (half_w, half_h) not in looks:
+                looks.append((half_w, half_h))
+        looks.sort(key=lambda p: -p[0])
+        if (nw * 10 > nh * 22) and nw >= 3000 and len(looks) >= 2:
+            # 21:9 3440x1440 / 3840x1600: default at ~2300w (2x >= 3840) so 4K-style chiclet bucketing
+            # keeps native 1x + 3-4 crisp 2x HiDPI tiles instead of letting 1x backing modes sneak in.
+            def_lw = looks[1][0]
+        elif half_h >= 640 and 2 * half_w <= max_w and 2 * half_h <= max_h:
+            def_lw = half_w
+        else:
+            def_lw = looks[min(1, len(looks) - 1)][0] if looks else (nw // 2)
 
     # Fallback if native is very small or unusual
     if not looks:
@@ -343,24 +363,37 @@ if not no_edid_patch:
         except Exception:
             pass
 
-# Build exact 4-format Apple Retina scale-resolutions entries (one-key-hidpi / upstream hidpi.sh format)
+# Build Apple Retina scale-resolutions entries (matching Apple's MacBook Pro Retina / Pro Display XDR
+# overrides): emit both 2x backing sizes (8B + 12B 0x1 + 16B 0x1/0x200000 + 16B 0x9/0xA00000) and their
+# paired 1x logical sizes (8B + 12B 0x1). CoreDisplay requires the 8B/12B/16B(1,0x200000) backing entries
+# to instantiate 2*lw x 2*lh modes in IOFBModes on 1080p panels where 2*lw > native.
 def pack_words(*words):
     return struct.pack(">" + "I" * len(words), *words)
 
 scale_entries = []
+seen = set()
+def add_entry(blob):
+    if blob not in seen:
+        seen.add(blob)
+        scale_entries.append(blob)
+
 for lw, lh in looks:
-    scale_entries.append(pack_words(2 * lw, 2 * lh))
-for lw, lh in looks:
-    scale_entries.append(pack_words(2 * lw, 2 * lh, 1, 0x00200000))
-for lw, lh in looks:
-    scale_entries.append(pack_words(2 * lw, 2 * lh, 1))
-for lw, lh in looks:
-    scale_entries.append(pack_words(2 * lw, 2 * lh, 9, 0x00A00000))
+    bw, bh = 2 * lw, 2 * lh
+    # 2x HiDPI backing
+    add_entry(pack_words(bw, bh, 9, 0x00A00000))
+    add_entry(pack_words(bw, bh, 1, 0x00200000))
+    add_entry(pack_words(bw, bh, 1))
+    add_entry(pack_words(bw, bh))
+    # Paired 1x logical size
+    if lw <= nw and lh <= nh:
+        add_entry(pack_words(lw, lh, 1))
+        add_entry(pack_words(lw, lh))
 
 plist = {
     "DisplayProductName": name,
     "DisplayVendorID": vid,
     "DisplayProductID": pid,
+    "IOGFlags": 4,
     "IntelXeHiDPI": True,
     "target-default-ppmm": float(ppmm),
     "scale-resolutions": scale_entries,
