@@ -1963,6 +1963,7 @@ private:
 	void pipeBWork();
 	bool lnlTcConnect(int tcIdx, int *maxLanesOut, uint8_t *pinAssignOut);
 	void lnlTcDisconnect(int tcIdx);
+	void lnlTcSanitizeLocked();
 	void pipeBWritePtesLnl();
 	void pipeBDrawTestPattern(uint32_t w, uint32_t h, uint32_t rb);
 	void connScan();
@@ -2874,12 +2875,13 @@ void IntelXeFramebuffer::irqHandle(uint32_t master)
 				uint32_t picaIer = 0, picaIir = 0;
 				if (sde & SDE_PICAINTERRUPT) {
 					picaIer = rd(PICAINTERRUPT_IER);
-					if (picaIer) wr(PICAINTERRUPT_IER, 0);
+					if (picaIer) { wr(PICAINTERRUPT_IER, 0); (void)rd(PICAINTERRUPT_IER); }
 					picaIir = rd(PICAINTERRUPT_IIR);
-					if (picaIir) wr(PICAINTERRUPT_IIR, picaIir);
+					if (picaIir) { wr(PICAINTERRUPT_IIR, picaIir); (void)rd(PICAINTERRUPT_IIR); }
 				}
 				wr(SDEIIR, sde);
-				if (picaIer) wr(PICAINTERRUPT_IER, picaIer);
+				(void)rd(SDEIIR);
+				if (picaIer) { wr(PICAINTERRUPT_IER, picaIer); (void)rd(PICAINTERRUPT_IER); }
 				const uint32_t hpdTrig = picaIir & (XELPDP_DP_ALT_HOTPLUG_MASK | XELPDP_TBT_HOTPLUG_MASK);
 				if (hpdTrig) {
 					uint32_t longs = 0;
@@ -2890,7 +2892,8 @@ void IntelXeFramebuffer::irqHandle(uint32_t master)
 						if (v & (XELPDP_DP_ALT_HPD_LONG | XELPDP_TBT_HPD_LONG)) longs |= 1u << (16 + tc);
 					}
 					fIrqHpd++;
-					if (fPipeBAllowed && fPipeBCall && !fStopping && (hpdTrig & XELPDP_DP_ALT_HOTPLUG_MASK) && longs)
+					const bool liveDrop = (fPipeB >= 0 && fPipeBTcOwned >= 0 && !(rd(PICAINTERRUPT_ISR) & (1u << (16 + fPipeBTcOwned))));
+					if (fPipeBAllowed && fPipeBCall && !fStopping && (hpdTrig & XELPDP_DP_ALT_HOTPLUG_MASK) && (longs || fPipeB < 0 || liveDrop))
 						thread_call_enter(fPipeBCall);
 				}
 			}
@@ -3120,19 +3123,47 @@ bool IntelXeFramebuffer::irqRegister(bool on)
 			wr(SDEIMR, rd(SDEIMR) & ~(tc & ~fHpdStormMask));
 			if (fHpdImrLock) IOSimpleLockUnlock(fHpdImrLock);
 		} else if (fPipeBAllowed) {
-			// Xe2_LPD PICA Type-C DP Alt Mode hotplug (xelpdp_hpd_irq_setup): unmask SDE_PICAINTERRUPT & PICA DP_ALT TC1..3
-			const uint32_t picaMask = 0x00070000u;   // TC1..TC3 DP Alt Mode HPD
-			for (int i = 0; i < 3; i++) {
+			// Xe2_LPD PICA Type-C DP Alt Mode hotplug (xelpdp_hpd_irq_setup + GEN3_IRQ_RESET):
+			// Pause DC5/DC6 & ensure PICA PW is up, mask/disable PICA IER and double-clear PICAINTERRUPT_IIR
+			// (two-deep FIFO) so SDEISR[31] drops LOW before clearing SDEIIR[31] and unmasking TC1..4 DP Alt HPD.
+			int irqSavedDc = 0;
+			if (fPipeB < 0 && fDcState > 0 && fDmcLoaded) {
+				dispLock();
+				if (fPipeB < 0 && fDcState > 0) {
+					irqSavedDc = fDcState;
+					const uint32_t dc = rd(intelxedmc::kDcStateEn);
+					wr(intelxedmc::kDcStateEn, (dc & ~intelxedmc::kDcStateEnDc5Dc6Mask) | intelxedmc::kDcStateDisable);
+					(void)rd(intelxedmc::kDcStateEn);
+				}
+				dispUnlock();
+			}
+			if (!(rd(XE2LPD_PICA_PW_CTL) & XE2LPD_PICA_CTL_POWER_STATUS)) {
+				wr(XE2LPD_PICA_PW_CTL, XE2LPD_PICA_CTL_POWER_REQUEST);
+				for (int w = 0; w < 200 && !(rd(XE2LPD_PICA_PW_CTL) & XE2LPD_PICA_CTL_POWER_STATUS); w++) IODelay(10);
+			}
+			const uint32_t picaMask = XELPDP_DP_ALT_HOTPLUG_MASK;   // TC1..TC4 DP Alt Mode HPD
+			wr(PICAINTERRUPT_IMR, 0xFFFFFFFFu);
+			wr(PICAINTERRUPT_IER, 0u);
+			(void)rd(PICAINTERRUPT_IER);
+			for (int i = 0; i < 4; i++) {
 				const uint32_t v = rd(XELPDP_PORT_HOTPLUG_CTL(i));
 				wr(XELPDP_PORT_HOTPLUG_CTL(i), v | XELPDP_DP_ALT_HOTPLUG_ENABLE);   // also W1C stale detect bits
 			}
-			wr(PICAINTERRUPT_IIR, rd(PICAINTERRUPT_IIR) & picaMask);
-			wr(PICAINTERRUPT_IER, rd(PICAINTERRUPT_IER) | picaMask);
-			wr(PICAINTERRUPT_IMR, rd(PICAINTERRUPT_IMR) & ~picaMask);
-			wr(SDEIIR, rd(SDEIIR) & SDE_PICAINTERRUPT);
+			wr(PICAINTERRUPT_IIR, 0xFFFFFFFFu); (void)rd(PICAINTERRUPT_IIR);
+			wr(PICAINTERRUPT_IIR, 0xFFFFFFFFu); (void)rd(PICAINTERRUPT_IIR);
+			wr(SDEIIR, SDE_PICAINTERRUPT); (void)rd(SDEIIR);
+			wr(SDEIIR, SDE_PICAINTERRUPT); (void)rd(SDEIIR);
 			wr(SDEIER, rd(SDEIER) | SDE_PICAINTERRUPT);
 			wr(SDEIMR, rd(SDEIMR) & ~SDE_PICAINTERRUPT);
+			wr(PICAINTERRUPT_IER, picaMask);
+			wr(PICAINTERRUPT_IMR, ~picaMask);
+			(void)rd(PICAINTERRUPT_IMR);
 			fHpd = rd(PICAINTERRUPT_ISR) & XELPDP_DP_ALT_HOTPLUG_MASK;
+			if (irqSavedDc > 0 && fPipeB < 0 && fDmcLoaded) {
+				dispLock();
+				if (fPipeB < 0 && fDcState > 0) (void)dcSetLocked(irqSavedDc);
+				dispUnlock();
+			}
 		}
 		fIrqVblLast = fIrqVbl; fIrqMiss = 0;
 		fVblMasked = false;
@@ -3158,6 +3189,12 @@ bool IntelXeFramebuffer::irqRegister(bool on)
 		wr(SDEIMR, rd(SDEIMR) | SDE_TC_HOTPLUG_MASK);
 	} else if (fPipeBAllowed) {
 		wr(SDEIMR, rd(SDEIMR) | SDE_PICAINTERRUPT);
+		wr(SDEIER, rd(SDEIER) & ~SDE_PICAINTERRUPT);
+		if (rd(XE2LPD_PICA_PW_CTL) & XE2LPD_PICA_CTL_POWER_STATUS) {
+			wr(PICAINTERRUPT_IMR, 0xFFFFFFFFu);
+			wr(PICAINTERRUPT_IER, 0u);
+			(void)rd(PICAINTERRUPT_IER);
+		}
 	}
 	if (fIntelXe && sym) (void)fIntelXe->callPlatformFunction(sym, false, &r, nullptr, nullptr, nullptr);   // none in flight after this
 	if (sym) sym->release();
@@ -6334,6 +6371,38 @@ void IntelXeFramebuffer::lnlTcDisconnect(int tcIdx)
 	FBLOG("tc%d: DP Alt disconnected (PB1 0x%08x)", tcIdx + 1, rd(pb1Reg));
 }
 
+// Release stale UEFI/firmware TC PHY ownership & TCSS power requests on inactive Type-C ports (Linux
+// intel_tc_port_sanitize_mode). While Display holds TC_PHY_OWNERSHIP / TCSS_POWER_REQUEST on an unused
+// TC port, LNL IOM refuses to renegotiate DP Alt Mode on boot or hot-replug (leaving TCSS_DDI_STATUS=0x8).
+// Caller holds dispLock().
+void IntelXeFramebuffer::lnlTcSanitizeLocked()
+{
+	if (!fIsLnl || !fRegs) return;
+	const uint32_t selA = fPipe >= 0 ? ((rd(TRANS_DDI_FUNC_CTL(fPipe)) >> 27) & 0xFu) : 0u;
+	for (int tc = 0; tc < 4; tc++) {
+		if (tc == fPipeBTcOwned) continue;
+		const int port = intelxeplan::kPortTc1 + tc;
+		if (selA == (uint32_t)(port + 1)) continue;   // never touch a TC port actively driving the primary pipe
+		const uint32_t pb1Reg = XELPDP_TC_PORT_BUF_CTL1(tc);
+		const uint32_t pb1 = rd(pb1Reg);
+		if (pb1 == 0xFFFFFFFFu || !(pb1 & (XELPDP_TC_PHY_OWNERSHIP | XELPDP_TCSS_POWER_REQUEST))) continue;
+		const uint32_t ddiReg = 0x64000u + (uint32_t)port * 0x100u;
+		const uint32_t clkReg = 0x16f260u + (uint32_t)tc * 0x200u;   // PORT_CLOCK_CTL
+		const uint32_t ddi = rd(ddiReg);
+		if (ddi != 0xFFFFFFFFu && (ddi & (kEnable | (1u << 29)))) {
+			wr(ddiReg, ddi & ~(kEnable | (1u << 29)));
+			wr(DDI_CLK_VALFREQ(port), 0);
+		}
+		const uint32_t clk = rd(clkReg);
+		if (clk != 0xFFFFFFFFu && (clk & (0x3u << 30))) wr(clkReg, 0);
+		wr(pb1Reg, pb1 & ~XELPDP_TC_PHY_OWNERSHIP);
+		wr(pb1Reg, rd(pb1Reg) & ~XELPDP_TCSS_POWER_REQUEST);
+		(void)rd(pb1Reg);
+		for (int t = 0; t < 50 && (rd(pb1Reg) & XELPDP_TCSS_POWER_STATE); t++) IODelay(100);
+		FBLOG("tc%d: released stale firmware PHY ownership (PB1 0x%08x -> 0x%08x, TCSS 0x%08x)", tc + 1, pb1, rd(pb1Reg), rd(TCSS_DDI_STATUS(tc)));
+	}
+}
+
 // Every port but the panel's: hotplug live (SDEISR on BMG; PICAINTERRUPT_ISR DP Alt Mode on LNL) -> TC connect (LNL) ->
 // AUX channel (power requested as probeEdid does, xelpdp_aux_power_well_enable), DPCD receiver caps (with extended caps),
 // SINK_COUNT of a branch device (e.g. Type-C dock DP-to-HDMI converter), EDID, mode. Caller holds fPipeBLock.
@@ -6408,6 +6477,10 @@ void IntelXeFramebuffer::connScan()
 				if (!(before & AUX_POWER_REQUEST)) wr(p.aux, rd(p.aux) & ~AUX_POWER_REQUEST);
 			}
 			if (tcTempConn && fPipeBTcOwned != tcIdx) lnlTcDisconnect(tcIdx);
+		} else if (fIsLnl && tcIdx >= 0 && tcIdx < 4 && fPipeBTcOwned != tcIdx) {
+			const uint32_t pb1 = rd(XELPDP_TC_PORT_BUF_CTL1(tcIdx));
+			if (pb1 != 0xFFFFFFFFu && (pb1 & (XELPDP_TC_PHY_OWNERSHIP | XELPDP_TCSS_POWER_REQUEST)))
+				lnlTcDisconnect(tcIdx);
 		}
 		if (!dp) { c.edidLen = 0; c.modeOk = false; c.sinkCount = 0xFF; c.name[0] = 0; }
 		c.dp = dp;
@@ -8032,6 +8105,7 @@ void IntelXeFramebuffer::dmcClearUnusedPowerWells()
 			}
 		}
 	}
+	lnlTcSanitizeLocked();
 	uint32_t clearedNow = 0;
 	for (uint32_t idx : intelxedmc::kUnusedPwOrder) {
 		const uint32_t reqBit = intelxedmc::pwReqBit(idx);
@@ -8058,6 +8132,9 @@ void IntelXeFramebuffer::dmcInit()
 	if (intelxeBootArg("IntelXeFB", "-intelxefb_nodmc", dummy, sizeof dummy)) {
 		fDmcAllowed = false;
 		FBLOG("dmc: disabled by boot-arg -intelxefb_nodmc");
+		dispLock();
+		lnlTcSanitizeLocked();
+		dispUnlock();
 		return;
 	}
 	// 1. Load embedded xe2lpd_dmc.bin (Main DMC + Pipe A/B/C DMCs)
