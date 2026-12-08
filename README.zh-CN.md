@@ -45,6 +45,7 @@
 - **双屏全硬件加速管线（`IntelXeFB.kext` + `IntelXe.kext` + `NMXAccel.kext` + `NVMTLDriver`）**：
   - **Pipe B 硬件 VBLANK 中断 + 零拷贝扫描翻页**：为副屏分配独立 GGTT 槽位（`0xD0000000..0xDBFFFFFF`，6 × 32 MB）和 `DE_PIPE_IIR(1)` 硬件 VBLANK 中断（`CVDisplayLink` 2 秒实测双屏均精确 `240/240 = 120.00 Hz`）；`NMXAccel` 扩展按头隔离的 `gNmxScan[16]` / `gNmxPresented[32]`，Phase 4 零回读命中率 **100%**，`flip_late = 0`。
   - **Pipe B 原生 256×256 ARGB 硬件光标（`0xDC000000`）**：独立 32-block 光标 DDB + LNL 系统内存 DMA 缓冲 + HiDPI 缩放坐标映射，副屏移动鼠标 0 GPU 合成开销。
+  - **通用一键多屏 HiDPI 脚本（`release/templates/hidpi.sh`）**：在上游单屏 `hidpi.sh` 基础上升级为通用 `one-key-hidpi` 风格脚本，自动枚举所有已连接屏幕（内屏 `IntelXeFramebuffer` + 外接屏 `IntelXeFramebufferPipe`），读取各头真实 `IOFBScalerInfo` 上限（`4096×2400` / `5120×2880`），按 16:10 / 16:9 / 21:9 自动生成 Retina 挡位与 `target-default-ppmm`，自动检测并把触发 `IOFBtv` 的 HDMI-TV CTA-861 EDID 修补为纯净 RGB-only EDID（保留高刷 DTD，重复运行幂等不丢补丁），支持 `--menu` 中文交互菜单且 100% 兼容上游 `IntelXe Manager`（`--status`/`--on`/`--off`）。
   - **多屏 `surfvram` 与缩放 HiDPI 深度修复**：
     - `IntelXe` `svFrameBytes()` 遍历全部已连接屏幕（含 `IntelXeFramebufferPipe`）取最小帧阈值（带 50ms 热插拔刷新），`NMXAccel` 同步强制 `surfvram` 与 scan-out 互斥，彻底根治副屏分辨率小于主屏时合成表面误入 `surfvram` 导致的卡旧帧问题。
     - `NVMTLDriver` 将 `NVMTL_SCANOUT_SLOTS` 扩至 `12`（60 秒空闲回收），并将 `g_ws_surf` 改为 128 槽写追踪开放寻址表，根治客户端窗口 `sid % 64` 哈希冲突踢掉 `3840×2160` 缩放中间层导致的同步 GPU flush 阻塞。
