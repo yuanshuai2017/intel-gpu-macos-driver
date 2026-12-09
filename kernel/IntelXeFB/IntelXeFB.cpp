@@ -247,6 +247,11 @@ int gHidpi = 0;            // HiDPI modes (opt-in): boot-arg intelxefb_hidpi=1 o
 int gVrrModes = 1;         // macOS Adaptive-Sync modes: IOFBTimingRange + programmable timings (see vrrModesInit); on by
                            // default since 0.1.3, off with intelxefb_vrrmodes=0 or NVRAM intelxefb-vrr-modes=0
 int gHwCursor = 1;         // debug.intelxefb_hwcursor: 0 = decline the hardware cursor (WindowServer draws it)
+int gRotate = 1;           // debug.intelxefb_rotate: 1 = advertise kIOScaleCanRotate & accept Metal-composited rotated modes (-intelxefb_norotate: off)
+int gBuiltInConn = 1;      // debug.intelxefb_builtin: 1 = report kIOConnectionBuiltIn on LNL eDP (-intelxefb_nobuiltin: 0 for diagnostics)
+static inline bool isValidRotateFlags(uint32_t sf) {
+	return sf == kIOScaleRotate0 || sf == kIOScaleRotate90 || sf == kIOScaleRotate180 || sf == kIOScaleRotate270;
+}
 int gDpms = 0;             // debug.intelxefb_dpms: display sleep powers the output down (see blank)
 int gVblPrecise = 1;       // debug.intelxefb_vbl_precise: wake in two legs (see early())
 int gPmGuard = 1;          // debug.intelxefb_pm_guard: after a resume, restore pagingState if IOGraphics' wake left it off (pmGuard)
@@ -338,16 +343,16 @@ struct NMXScanout {
 	unsigned long long vblAgoNs, frameNs;
 };
 struct NMXDpaRun { unsigned long long dpa, len; };
-// Scan-out slots: 64 MB GGTT windows (a 4K frame is 33 MB) below the firmware's surface, which sits at 0xfc000000 on
-// this card. xe's GGTT allocator owns all of it on Linux; here IntelXe.kext uses only the first 0xd000000 (IntelXe.h), and
-// these stay below GUC_GGTT_TOP (0xfee00000) like everything else.
-constexpr uint32_t kSlotGgtt = 0xE0000000u, kSlotSpan = 0x4000000u;
+// Scan-out slots: 32 MB GGTT windows (fits up to 4K 32bpp: 3840x2160x4 = 31.64 MB; LNL 2880x1800x4 = 19.78 MB) below
+// the firmware's surface (0xfc000000). 12 x 32 MB = 384 MB (0xe0000000..0xf7ffffff), identical footprint to 6 x 64 MB
+// while avoiding transient kIOReturnNoResources (0xe00002be) stalls when WindowServer swaps buffers across mode/rotation changes.
+constexpr uint32_t kSlotGgtt = 0xE0000000u, kSlotSpan = 0x2000000u;
 // HiDPI (0.1.3): a mode larger than the panel (CoreDisplay's scaled timings, horizontalScaled above the active width,
 // which the plane scaler shrinks to the panel) has its home surface in a display buffer from IntelXe.kext, mapped at
 // kHomeGgtt between the scan-out slots and the cursor; the firmware's surface holds the panel's size only. The largest
 // is 4096 wide: the scaler's source width limit on display 14 (skl_scaler_max_src_size), 4096x2304 at 16:9.
 constexpr uint32_t kHomeGgtt = 0xF8000000u, kScalerMaxW = 4096, kScalerMaxH = 2304, kHomeMax = kScalerMaxW * kScalerMaxH * 4;
-constexpr int kSlots = 6;
+constexpr int kSlots = 12;
 constexpr uint32_t kGsm = 0x800000;    // GGTT PTEs: BAR0 + 8 MB, 8 bytes per 4 KB page (xe_ggtt_init_early)
 constexpr uint64_t kPteAddr = 0x000FFFFFFFFFF000ull;
 constexpr uint32_t kEnable = 1u << 31;
@@ -488,6 +493,7 @@ class IntelXeFramebuffer : public IOFramebuffer {
 	uint16_t fBlHw = 0;
 	uint32_t fBlSets = 0, fBlSkipped = 0, fBlErrors = 0, fBlRestores = 0;
 	uint8_t fBlCap0 = 0, fBlCap1 = 0, fBlCap2 = 0, fBlCtrl = 0;
+	uint32_t fBlDsyp = 2;   // AppleBacklightDisplay gIODisplayPowerStateKey: 0=off, 1=half-dim, 2=full on
 	bool fBlAllowed = true, fBlBound = false;
 	struct BlCall { char key[24]; uint32_t val; };
 	BlCall fBlHist[8] = {};
@@ -509,7 +515,10 @@ public:
 		e.val = v;
 	}
 	bool blSetUiLevel(uint32_t ui);
+	bool blSetHwFromUi(uint32_t ui);
 	bool blSetLinearLevel(uint32_t lin);
+	bool blSetPowerState(uint32_t dsyp);
+	uint32_t blPowerState() const { return fBlDsyp; }
 	void blSyncDisplay() { if (fBlHandler) fBlHandler->doUpdate(); }
 	int blInfo(char *buf, size_t len);
 private:
@@ -648,6 +657,7 @@ private:
 	// WindowServer's coordinate space for the cursor: the mode's size as reported (a HiDPI mode's scaled size, while the
 	// plane runs the panel's size; fModeW/H otherwise)
 	uint32_t fCurSpaceW = 0, fCurSpaceH = 0;
+	uint32_t fCurRotate = 0;          // active mode's kIOScaleRotateFlags (0 = normal; non-zero = GPU-composited cursor)
 	IODisplayModeID fMode = 1;
 	bool fScaling = true;             // -intelxefb_noscale offers the native size only
 	bool fRates = true;               // -intelxefb_norates offers the firmware's refresh only
@@ -729,7 +739,9 @@ private:
 	bool modeLookup(IODisplayModeID mode, uint32_t *w, uint32_t *h, uint32_t *vt, uint64_t *pclk, uint32_t *ext) const {
 		if (const Prog *pm = progFind(mode)) {
 			const bool sc = pm->t.horizontalScaled && pm->t.verticalScaled;   // a HiDPI timing: the plane scans out more
-			*w = sc ? pm->t.horizontalScaled : fWidth; *h = sc ? pm->t.verticalScaled : fHeight;
+			const bool swap = (pm->t.scalerFlags & kIOScaleSwapAxes) != 0;
+			*w = sc ? pm->t.horizontalScaled : (swap ? fHeight : fWidth);
+			*h = sc ? pm->t.verticalScaled : (swap ? fWidth : fHeight);
 			*vt = pm->t.verticalActive + pm->t.verticalBlanking;
 			*pclk = pm->t.pixelClock; *ext = pm->t.verticalBlankingExtension;
 			return true;
@@ -1393,8 +1405,16 @@ public:
 		info->flags = kDisplayModeValidFlag | kDisplayModeSafeFlag | (fw ? kDisplayModeDefaultFlag : 0);
 		// an EDID size of another aspect (1280x1024 on 16:9) fills the panel: say so, as Apple's drivers do
 		if (mode >= 1 && mode <= fNumModes && fModes[mode - 1].stretched) info->flags |= kDisplayModeStretchedFlag;
-		if (const Prog *pm = progFind(mode))
-			if (pm->t.horizontalScaled && pm->t.horizontalScaled != pm->t.horizontalActive) info->flags |= kDisplayModeAcceleratorBackedFlag;
+		if (const Prog *pm = progFind(mode)) {
+			const bool scaled = pm->t.horizontalScaled && pm->t.verticalScaled;
+			const bool rotated = (pm->t.scalerFlags & kIOScaleRotateFlags) != 0;
+			if (rotated || (scaled && (pm->t.horizontalScaled != pm->t.horizontalActive || pm->t.verticalScaled != pm->t.verticalActive)))
+				info->flags |= kDisplayModeAcceleratorBackedFlag;
+			// CoreDisplay::isDisplayDeviceHIDPI() checks nominalWidth >= 2048 without swapping for portrait, which would
+			// otherwise strip kDisplayModeValidFlag from 2x HiDPI modes at 90/270 deg on a 2880x1800 panel (1800 < 2048).
+			// Setting kDisplayModeValidForHiResFlag preserves HiDPI validity across all 4 orientations.
+			if (rotated) info->flags |= kDisplayModeValidForHiResFlag;
+		}
 		return kIOReturnSuccess;
 	}
 	IOReturn validateDetailedTiming(void *description, IOByteCount size) override;
@@ -1404,7 +1424,14 @@ public:
 		uint32_t w, h, vt0, ext0; uint64_t pc0;
 		if (!modeLookup(mode, &w, &h, &vt0, &pc0, &ext0) || depth != 0 || aperture != kIOFBSystemAperture || !pi) return kIOReturnUnsupportedMode;
 		bzero(pi, sizeof(*pi));
-		pi->bytesPerRow = (w * 4 + 63) & ~63u; pi->bitsPerPixel = 32; pi->pixelType = kIORGBDirectPixels;
+		uint32_t rb = (w == fWidth && h == fHeight && fRowBytes) ? fRowBytes : ((w * 4 + 63) & ~63u);
+		// For rotated native portrait (e.g. 1800x2880), 64-byte pitch rounding adds 32 B/row (20.83 MB > 20.74 MB aperture),
+		// triggering IOGraphicsFamily VENDOR_BUG. Using exact w*4 (7200*2880 == 20,736,000) fits the aperture while
+		// satisfying CoreDisplay's minRowBytes = nominalWidth * 4 check.
+		if (progFind(mode) && (uint64_t)rb * h > (uint64_t)fRowBytes * fHeight && (uint64_t)w * 4 * h <= (uint64_t)fRowBytes * fHeight)
+			rb = w * 4;
+		pi->bytesPerRow = rb;
+		pi->bitsPerPixel = 32; pi->pixelType = kIORGBDirectPixels;
 		pi->componentCount = 3; pi->bitsPerComponent = 8;
 		pi->componentMasks[0] = 0x00FF0000; pi->componentMasks[1] = 0x0000FF00; pi->componentMasks[2] = 0x000000FF;
 		strlcpy(pi->pixelFormat, IO32BitDirectPixels, sizeof(pi->pixelFormat));
@@ -1420,7 +1447,7 @@ public:
 		if (const Prog *pm = progFind(mode)) {   // CoreDisplay's own timing, extension included
 			bzero(info, sizeof(*info));
 			info->appleTimingID = kIOTimingIDInvalid;
-			info->flags = kIODetailedTimingValid;
+			info->flags = kIODetailedTimingValid | ((pm->t.horizontalScaled || pm->t.verticalScaled || pm->t.scalerFlags) ? kIOScalingInfoValid : 0);
 			info->detailedInfo.v2 = pm->t;   // as installed (the mode id stays in __reservedA[0])
 			return kIOReturnSuccess;
 		}
@@ -1448,7 +1475,9 @@ public:
 		if (mode == fMode) return kIOReturnSuccess;
 		// the cursor's coordinates come in the reported size (a HiDPI mode's scaled size); the plane runs the panel's
 		const uint32_t spaceW = w, spaceH = h;
-		if (progFind(mode)) { w = fWidth; h = fHeight; }   // accelerator backed: WindowServer scales on the GPU
+		const Prog *pm = progFind(mode);
+		const uint32_t newRot = pm ? (pm->t.scalerFlags & kIOScaleRotateFlags) : 0;
+		if (pm) { w = fWidth; h = fHeight; }   // accelerator backed: WindowServer scales/rotates on the GPU
 		const uint64_t need = (uint64_t)((w * 4 + 63) & ~63u) * h;
 		if (need > (uint64_t)fRowBytes * fHeight && (need > kHomeMax || !homeBigAlloc())) {
 			FBLOG("mode 0x%x: %ux%u needs the HiDPI home surface, which is not available", (unsigned)mode, w, h);
@@ -1462,9 +1491,15 @@ public:
 		if (pclk != fPclkCur) programPixelClock(pclk);
 		if (vt != fModeVT) programVTotalFixed(vt);
 		if (w != fModeW || h != fModeH) programMode(w, h);
-		if (spaceW != fCurSpaceW || spaceH != fCurSpaceH) {
-			fCurSpaceW = spaceW; fCurSpaceH = spaceH;
-			if (fCurReady) { IOLockLock(fCurImgLock); cursorRender(); IOLockUnlock(fCurImgLock); cursorRefresh(); }
+		if (spaceW != fCurSpaceW || spaceH != fCurSpaceH || newRot != fCurRotate) {
+			fCurSpaceW = spaceW; fCurSpaceH = spaceH; fCurRotate = newRot;
+			if (fCurReady) {
+				if (fCurRotate) {
+					if (fCurLock) { IOSimpleLockLock(fCurLock); fCurHave = false; cursorWriteLocked(); IOSimpleLockUnlock(fCurLock); }
+				} else {
+					IOLockLock(fCurImgLock); cursorRender(); IOLockUnlock(fCurImgLock); cursorRefresh();
+				}
+			}
 		}
 		fMode = mode;
 		fVrrModeExt = ext; fVrrModeWants = ext != 0;
@@ -1474,8 +1509,8 @@ public:
 		dispUnlock();
 		if (savedPsr > 0 && !fVrrOn) (void)psrSet(savedPsr);
 		const uint32_t r16 = (uint32_t)((pclk << 16) / ((uint64_t)fHT * vt));
-		FBLOG("mode 0x%x: %ux%u%s, vertical total %u, pixel clock %llu kHz (%u.%02u Hz)%s", (unsigned)mode, w, h,
-		      w == fWidth ? "" : " scaled to the panel", vt, pclk / 1000, r16 >> 16, ((r16 & 0xFFFF) * 100) >> 16,
+		FBLOG("mode 0x%x: %ux%u%s (space %ux%u rot 0x%x), vertical total %u, pixel clock %llu kHz (%u.%02u Hz)%s", (unsigned)mode, w, h,
+		      w == fWidth ? "" : " scaled to the panel", spaceW, spaceH, newRot, vt, pclk / 1000, r16 >> 16, ((r16 & 0xFFFF) * 100) >> 16,
 		      ext ? ", variable refresh" : "");
 		return kIOReturnSuccess;
 	}
@@ -1735,7 +1770,7 @@ public:
 	IOReturn getAttribute(IOSelect attribute, uintptr_t *value) override {
 		if (attribute == kIOWindowServerActiveAttribute) { if (value) *value = 1; return kIOReturnSuccess; }
 		if (attribute == kIOHardwareCursorAttribute) {
-			if (value) *value = (fCurReady && gHwCursor) ? 1 : 0;
+			if (value) *value = (fCurReady && gHwCursor && !fCurRotate) ? 1 : 0;
 			return kIOReturnSuccess;
 		}
 		return IOFramebuffer::getAttribute(attribute, value);
@@ -1756,12 +1791,22 @@ public:
 		if (!value) return kIOReturnBadArgument;
 		switch (attr) {
 		case kConnectionEnable: case kConnectionCheckEnable: *value = 1; return kIOReturnSuccess;
-		case kConnectionFlags: *value = fIsLnl ? kIOConnectionBuiltIn : 0; return kIOReturnSuccess;   // LNL eDP is a built-in panel
+		case kConnectionFlags: *value = (fIsLnl && gBuiltInConn) ? kIOConnectionBuiltIn : 0; return kIOReturnSuccess;   // LNL eDP is a built-in panel
 		case kConnectionColorModesSupported: case kConnectionColorMode: *value = 0x00000001; return kIOReturnSuccess;
 		case kConnectionColorDepthsSupported: case kConnectionControllerColorDepth: case kConnectionControllerDepthsSupported:
 			*value = 0x00000002; return kIOReturnSuccess;
 		default: return IOFramebuffer::getAttributeForConnection(idx, attr, value);
 		}
+	}
+	IOReturn getAppleSense(IOIndex idx, UInt32 *senseType, UInt32 *primary, UInt32 *extended, UInt32 *displayType) override {
+		if (idx == 0 && fIsLnl && gBuiltInConn && blReady()) {
+			if (senseType) *senseType = 0;         // kSimpleSense
+			if (primary) *primary = 0;
+			if (extended) *extended = 0;
+			if (displayType) *displayType = 2;     // kPanelTFTConnect (AppleBacklightDisplay::probe mask 0x104004)
+			return kIOReturnSuccess;
+		}
+		return IOFramebuffer::getAppleSense(idx, senseType, primary, extended, displayType);
 	}
 	bool hasDDCConnect(IOIndex idx) override { return idx == 0 && fEdidLen; }
 	IOReturn getDDCBlock(IOIndex idx, UInt32 block, IOSelect type, IOOptionBits, UInt8 *data, IOByteCount *length) override {
@@ -2028,6 +2073,8 @@ class IntelXeBacklightHandler : public IODisplayParameterHandler {
 	IntelXeFramebuffer *fFB = nullptr;
 	IODisplayParameterHandler *fOrig = nullptr;
 	IODisplay *fDisplay = nullptr;
+	uint32_t fProbeUi = xebl::kUiMax;
+	uint32_t fProbeLin = xebl::kLinMax;
 public:
 	bool initWithFB(IntelXeFramebuffer *fb, IODisplayParameterHandler *orig) {
 		if (!IODisplayParameterHandler::init()) return false;
@@ -2036,12 +2083,20 @@ public:
 		return true;
 	}
 	IODisplayParameterHandler *origHandler() const { return fOrig; }
+	void setOrigHandler(IODisplayParameterHandler *orig) {
+		if (orig == fOrig || orig == this) return;
+		if (orig) orig->retain();
+		OSSafeReleaseNULL(fOrig);
+		fOrig = orig;
+	}
 	void detachFB() { fFB = nullptr; fDisplay = nullptr; OSSafeReleaseNULL(fOrig); }
 	void free() override { OSSafeReleaseNULL(fOrig); IODisplayParameterHandler::free(); }
-	// Expose "brightness" [0..1024] + "linear-brightness" [0..65536] + "usable-linear-brightness" [0..65536].
-	// CoreDisplay on macOS 26 requires linear-brightness for built-in panels (kIOConnectionBuiltIn) and uses
-	// 16.16 fixed-point [0..65536]. Never expose *-probe or let usable-linear-brightness clobber hardware brightness.
-	void writeBlKeysMutable(OSDictionary *dict) {
+	// Expose "brightness" [0..1024] + "linear-brightness" [0..65536] + "usable-linear-brightness" [0..65536]
+	// plus side-effect-free "brightness-probe" / "linear-brightness-probe" for CoreDisplay's bidirectional
+	// perceptual <-> linear conversion (RefreshUserBrightness & GetUserBrightness).
+	// Without *-probe, CoreDisplay::Display::GetUserBrightness() falls back to 1.0 whenever corebrightnessd
+	// updates linear-brightness (pinning System Settings' slider at 100% and poisoning ALS curve anchoring).
+	void writeAllBlKeysMutable(OSDictionary *dict) {
 		const SInt32 uiMax  = (SInt32)xebl::kUiMax;
 		const SInt32 linMax = (SInt32)xebl::kLinMax;
 		const SInt32 curUi  = (SInt32)fFB->blUiLevel();
@@ -2052,8 +2107,34 @@ public:
 		IODisplay::setParameter(dict, gIODisplayLinearBrightnessKey, curLin);
 		IODisplay::addParameter(dict, gIODisplayUsableLinearBrightnessKey, 0, linMax);
 		IODisplay::setParameter(dict, gIODisplayUsableLinearBrightnessKey, linMax);
+		IODisplay::addParameter(dict, gIODisplayBrightnessProbeKey, 0, uiMax);
+		IODisplay::setParameter(dict, gIODisplayBrightnessProbeKey, (SInt32)fProbeUi);
+		IODisplay::addParameter(dict, gIODisplayLinearBrightnessProbeKey, 0, linMax);
+		IODisplay::setParameter(dict, gIODisplayLinearBrightnessProbeKey, (SInt32)fProbeLin);
+		// Expose "dsyp" (gIODisplayPowerStateKey, 0=off, 1=half-dim, 2=full on) BEFORE
+		// AppleBacklightDisplay::initPowerManagement() runs. Without "dsyp", AppleBacklightDisplay
+		// hardcodes fMaxBrightness=255 and clamps brightness to 255/1024 (33 nits!) on wake from halfdim!
+		IODisplay::addParameter(dict, gIODisplayPowerStateKey, 0, 2);
+		IODisplay::setParameter(dict, gIODisplayPowerStateKey, (SInt32)fFB->blPowerState());
 	}
-	bool publishParams(IODisplay *display) {
+	void writeProbeKeysMutable(OSDictionary *dict) {
+		const SInt32 uiMax  = (SInt32)xebl::kUiMax;
+		const SInt32 linMax = (SInt32)xebl::kLinMax;
+		IODisplay::addParameter(dict, gIODisplayBrightnessProbeKey, 0, uiMax);
+		IODisplay::setParameter(dict, gIODisplayBrightnessProbeKey, (SInt32)fProbeUi);
+		IODisplay::addParameter(dict, gIODisplayLinearBrightnessProbeKey, 0, linMax);
+		IODisplay::setParameter(dict, gIODisplayLinearBrightnessProbeKey, (SInt32)fProbeLin);
+	}
+	void writeLinearAndUiKeysMutable(OSDictionary *dict) {
+		const SInt32 uiMax  = (SInt32)xebl::kUiMax;
+		const SInt32 linMax = (SInt32)xebl::kLinMax;
+		IODisplay::addParameter(dict, gIODisplayBrightnessKey, 0, uiMax);
+		IODisplay::setParameter(dict, gIODisplayBrightnessKey, (SInt32)fFB->blUiLevel());
+		IODisplay::addParameter(dict, gIODisplayLinearBrightnessKey, 0, linMax);
+		IODisplay::setParameter(dict, gIODisplayLinearBrightnessKey, (SInt32)fFB->blLinearLevel());
+	}
+	enum PublishScope : uint8_t { kPubAll = 0, kPubProbeOnly = 1, kPubLinearAndUi = 2 };
+	bool publishParams(IODisplay *display, PublishScope scope = kPubAll) {
 		if (!display || !fFB || !fFB->blReady()) return false;
 		OSObject *cur = display->copyProperty(gIODisplayParametersKey);
 		OSDictionary *oldDict = OSDynamicCast(OSDictionary, cur);
@@ -2061,7 +2142,9 @@ public:
 		                                : OSDictionary::withCapacity(8);
 		OSSafeReleaseNULL(cur);
 		if (!newDict) return false;
-		writeBlKeysMutable(newDict);
+		if (scope == kPubProbeOnly) writeProbeKeysMutable(newDict);
+		else if (scope == kPubLinearAndUi) writeLinearAndUiKeysMutable(newDict);
+		else writeAllBlKeysMutable(newDict);
 		display->setProperty(gIODisplayParametersKey, newDict);
 		newDict->release();
 		return true;
@@ -2070,7 +2153,9 @@ public:
 		if (!display) return false;
 		bool origOk = fOrig ? fOrig->setDisplay(display) : false;
 		if (!fFB || !fFB->blReady()) return origOk;
-		if (!publishParams(display)) return origOk;
+		fProbeUi  = fFB->blUiLevel();
+		fProbeLin = fFB->blLinearLevel();
+		if (!publishParams(display, kPubAll)) return origOk;
 		fDisplay = display;
 		fFB->blNoteDisplayBound();
 		FBLOG("backlight: bound to %s, ui=%u/%u linear=%u/%u",
@@ -2082,28 +2167,38 @@ public:
 		if (!paramName) return false;
 		if (fFB && fFB->blReady()) {
 			const char *kn = paramName->getCStringNoCopy();
-			fFB->blNoteCall(kn, (uint32_t)value);
-			bool handled = false;
-			if (paramName == gIODisplayBrightnessKey) {
-				if (!fFB->blSetUiLevel(value)) return false;
-				handled = true;
+			if (paramName == gIODisplayBrightnessProbeKey) {
+				const uint32_t ui = (value > xebl::kUiMax) ? xebl::kUiMax : (uint32_t)value;
+				fProbeUi = ui;
+				fProbeLin = xebl::uiToLinear(ui, gBlGamma != 0);
+				if (params && (params->setOptions(0, 0) & OSCollection::kImmutable) == 0) writeProbeKeysMutable(params);
+				if (fDisplay) (void)publishParams(fDisplay, kPubProbeOnly);
+				return true;
+			} else if (paramName == gIODisplayLinearBrightnessProbeKey) {
+				const uint32_t lin = (value > xebl::kLinMax) ? xebl::kLinMax : (uint32_t)value;
+				fProbeLin = lin;
+				fProbeUi = xebl::linearToUi(lin, gBlGamma != 0);
+				if (params && (params->setOptions(0, 0) & OSCollection::kImmutable) == 0) writeProbeKeysMutable(params);
+				if (fDisplay) (void)publishParams(fDisplay, kPubProbeOnly);
+				return true;
+			} else if (paramName == gIODisplayPowerStateKey) {
+				// AppleBacklightDisplay::updatePowerParam() drives display power states here:
+				// 0 = off/sleep, 1 = idle half-dim, 2 = full on (restoring exact pre-dim fBlLin!).
+				fFB->blNoteCall("dsyp", (uint32_t)value);
+				return fFB->blSetPowerState(value);
+			} else if (paramName == gIODisplayBrightnessKey) {
+				fFB->blNoteCall(kn, (uint32_t)value);
+				return fFB->blSetHwFromUi(value);
 			} else if (paramName == gIODisplayLinearBrightnessKey) {
+				fFB->blNoteCall(kn, (uint32_t)value);
 				if (!fFB->blSetLinearLevel(value)) return false;
-				handled = true;
+				if (params && (params->setOptions(0, 0) & OSCollection::kImmutable) == 0) writeLinearAndUiKeysMutable(params);
+				if (fDisplay) (void)publishParams(fDisplay, kPubLinearAndUi);
+				return true;
 			} else if (paramName == gIODisplayUsableLinearBrightnessKey) {
 				return true;   // ceiling query/update: never overwrite actual brightness
 			} else if (paramName == gIODisplayParametersCommitKey || (kn && !strcmp(kn, "flush"))) {
 				if (fOrig) (void)fOrig->doIntegerSet(params, paramName, value);
-				return true;
-			}
-			if (handled) {
-				if (params && (params->setOptions(0, 0) & OSCollection::kImmutable) == 0) {
-					writeBlKeysMutable(params);
-				}
-				// Always publish a fresh mutable copy to IODisplay's registry property (never mutating an
-				// immutable collection in place, avoiding OSCollection.cpp:70) so Control Center /
-				// DisplayServices immediately observes the updated brightness level.
-				if (fDisplay) (void)publishParams(fDisplay);
 				return true;
 			}
 		}
@@ -2212,20 +2307,57 @@ void IntelXeFramebuffer::blInit()
 		return;
 	}
 	fBlHw  = fBl.hwCur;
-	fBlLin = gBlGamma ? xebl::hwToPerceptual(fBl, fBlHw) : xebl::hwToLinear(fBl, fBlHw);
-	fBlUi  = xebl::hwToUi(fBl, fBlHw);
+	fBlLin = xebl::hwToLinear(fBl, fBlHw);
+	fBlUi  = xebl::linearToUi(fBlLin, gBlGamma != 0);
 	FBLOG("backlight: %s ready, hw %u..%u (boot %u, edid %u..%u), ui %u/%u (hdr cap1=0x%02x ctrl=0x%02x)",
 	      xebl::modeName(fBl.mode), fBl.hwMin, fBl.hwMax, fBlHw, in.edidMinNits, in.edidMaxNits,
 	      fBlUi, xebl::kUiMax, fBlCap1, fBlCtrl);
+	// Register an IODisplayParameterHandler child named "backlight" BEFORE IOFramebuffer::start()/open()
+	// so IOGraphicsFamily sets gIOFBHaveBacklight = 1 and matches AppleBacklightDisplay (score 3000) instead
+	// of AppleDisplay (score 2000). WindowServer's sandbox only permits setting brightness-probe /
+	// linear-brightness-probe on AppleBacklightDisplay. (AppleIntelPanelA only matches IOACPIPlatformDevice.)
+	auto *h = new IntelXeBacklightHandler;
+	if (h) {
+		if (h->initWithFB(this, nullptr)) {
+			h->setName("backlight");
+			h->setProperty(kIOMatchCategoryKey, "IODisplayParameters");
+			if (h->attach(this)) {
+				if (h->start(this)) {
+					fBlHandler = h;
+					h->registerService();
+				} else {
+					h->detach(this);
+					h->release();
+				}
+			} else {
+				h->release();
+			}
+		} else {
+			h->release();
+		}
+	}
 }
 
 void IntelXeFramebuffer::blAttachHandler()
 {
-	if (!blReady() || fBlHandler) return;
+	if (!blReady()) return;
 	IODisplayParameterHandler *orig = OSDynamicCast(IODisplayParameterHandler, getProperty(gIODisplayParametersKey));
+	if (fBlHandler) {
+		auto *h = static_cast<IntelXeBacklightHandler *>(fBlHandler);
+		if (orig && orig != fBlHandler) {
+			h->setOrigHandler(orig);
+			setProperty(gIODisplayParametersKey, h);
+			FBLOG("backlight: installed IODisplayParameters handler (wrapping %s)",
+			      orig->getMetaClass()->getClassName());
+		} else if (!orig) {
+			setProperty(gIODisplayParametersKey, h);
+		}
+		return;
+	}
 	auto *h = new IntelXeBacklightHandler;
 	if (!h) return;
 	if (!h->initWithFB(this, orig)) { h->release(); return; }
+	h->setName("backlight");
 	h->setProperty(kIOMatchCategoryKey, "IODisplayParameters");
 	if (!h->attach(this)) { h->release(); return; }
 	if (!h->start(this)) { h->detach(this); h->release(); return; }
@@ -2252,25 +2384,88 @@ void IntelXeFramebuffer::blDetachHandler()
 void IntelXeFramebuffer::blRestoreLocked(const char *why)
 {
 	if (!blReady()) return;
-	if (blWriteHwLocked(fBlHw, true)) fBlRestores++;
-	else FBLOG("backlight: restore failed on %s (hw=%u)", why, fBlHw);
+	fBlDsyp = 2;
+	const uint16_t targetHw = xebl::linearToHw(fBl, fBlLin);
+	if (blWriteHwLocked(targetHw, true)) {
+		fBlHw = targetHw;
+		fBlRestores++;
+	} else {
+		FBLOG("backlight: restore failed on %s (hw=%u)", why, targetHw);
+	}
+}
+
+bool IntelXeFramebuffer::blSetPowerState(uint32_t dsyp)
+{
+	if (!blReady()) return false;
+	if (dsyp > 2u) dsyp = 2u;
+	bool ok = true;
+	dispLock();
+	fBlDsyp = dsyp;
+	uint16_t targetHw = 0;
+	if (dsyp == 0u) {
+		targetHw = 0;
+	} else if (dsyp == 1u) {
+		// Idle half-dim: gently dim to 25% of current linear luminance (at least hwMin) while preserving fBlUi/fBlLin
+		const uint32_t dimLin = fBlLin ? ((fBlLin >= 4u) ? (fBlLin / 4u) : 1u) : 0u;
+		targetHw = xebl::linearToHw(fBl, dimLin);
+	} else {
+		// Full on: restore exact 16-bit pre-dim linear target!
+		targetHw = xebl::linearToHw(fBl, fBlLin);
+	}
+	const uint16_t prevHw = fBlHw;
+	fBlHw = targetHw;
+	if (!fBlanked) {
+		if (targetHw == prevHw) fBlSkipped++;
+		else {
+			// Ensure AUX enable/OUI when lighting back up from 0 nits (display off -> on)
+			const bool wakingFromOff = (prevHw == 0 && targetHw > 0);
+			ok = blWriteHwLocked(targetHw, wakingFromOff);
+			if (ok) fBlSets++;
+		}
+	}
+	dispUnlock();
+	return ok;
+}
+
+bool IntelXeFramebuffer::blSetHwFromUi(uint32_t ui)
+{
+	if (!blReady()) return false;
+	if (ui > xebl::kUiMax) ui = xebl::kUiMax;
+	bool ok = true;
+	dispLock();
+	const uint32_t lin = (ui == fBlUi) ? fBlLin : xebl::uiToLinear(ui, gBlGamma != 0);
+	const uint16_t hw = xebl::linearToHw(fBl, lin);
+	const uint16_t prevHw = fBlHw;
+	fBlHw = hw;
+	if (!fBlanked) {
+		if (hw == prevHw) fBlSkipped++;
+		else { ok = blWriteHwLocked(hw, prevHw == 0 && hw > 0); if (ok) fBlSets++; }
+	}
+	dispUnlock();
+	return ok;
 }
 
 bool IntelXeFramebuffer::blSetUiLevel(uint32_t ui)
 {
 	if (!blReady()) return false;
 	if (ui > xebl::kUiMax) ui = xebl::kUiMax;
-	const uint32_t lin = (ui >= xebl::kUiMax) ? xebl::kLinMax : (ui << 6);
-	const uint16_t hw = gBlGamma ? xebl::perceptualToHw(fBl, lin) : xebl::linearToHw(fBl, lin);
+	const uint32_t lin = xebl::uiToLinear(ui, gBlGamma != 0);
 	bool ok = true;
 	dispLock();
-	const uint16_t prevHw = fBlHw;
 	fBlUi = ui;
 	fBlLin = lin;
+	uint16_t hw = 0;
+	if (fBlDsyp == 1u) {
+		const uint32_t dimLin = lin ? ((lin >= 4u) ? (lin / 4u) : 1u) : 0u;
+		hw = xebl::linearToHw(fBl, dimLin);
+	} else if (fBlDsyp >= 2u) {
+		hw = xebl::linearToHw(fBl, lin);
+	}
+	const uint16_t prevHw = fBlHw;
 	fBlHw = hw;
 	if (!fBlanked) {
 		if (hw == prevHw) fBlSkipped++;
-		else { ok = blWriteHwLocked(hw, false); if (ok) fBlSets++; }
+		else { ok = blWriteHwLocked(hw, prevHw == 0 && hw > 0); if (ok) fBlSets++; }
 	}
 	dispUnlock();
 	return ok;
@@ -2280,17 +2475,25 @@ bool IntelXeFramebuffer::blSetLinearLevel(uint32_t lin)
 {
 	if (!blReady()) return false;
 	if (lin > xebl::kLinMax) lin = xebl::kLinMax;
-	const uint16_t hw = gBlGamma ? xebl::perceptualToHw(fBl, lin) : xebl::linearToHw(fBl, lin);
+	// linear-brightness is true linear luminance [0..65536]; perceptual slider <-> linear conversion
+	// happens via brightness-probe / linear-brightness-probe in IntelXeBacklightHandler.
+	const uint32_t ui = xebl::linearToUi(lin, gBlGamma != 0);
 	bool ok = true;
 	dispLock();
-	const uint16_t prevHw = fBlHw;
 	fBlLin = lin;
+	fBlUi = ui;
+	uint16_t hw = 0;
+	if (fBlDsyp == 1u) {
+		const uint32_t dimLin = lin ? ((lin >= 4u) ? (lin / 4u) : 1u) : 0u;
+		hw = xebl::linearToHw(fBl, dimLin);
+	} else if (fBlDsyp >= 2u) {
+		hw = xebl::linearToHw(fBl, lin);
+	}
+	const uint16_t prevHw = fBlHw;
 	fBlHw = hw;
-	fBlUi = (lin == 0) ? 0u : ((lin >= xebl::kLinMax) ? xebl::kUiMax : ((lin + 32u) >> 6));
-	if (lin > 0 && fBlUi == 0) fBlUi = 1u;
 	if (!fBlanked) {
 		if (hw == prevHw) fBlSkipped++;
-		else { ok = blWriteHwLocked(hw, false); if (ok) fBlSets++; }
+		else { ok = blWriteHwLocked(hw, prevHw == 0 && hw > 0); if (ok) fBlSets++; }
 	}
 	dispUnlock();
 	return ok;
@@ -2299,9 +2502,9 @@ bool IntelXeFramebuffer::blSetLinearLevel(uint32_t lin)
 int IntelXeFramebuffer::blInfo(char *buf, size_t len)
 {
 	int n = snprintf(buf, len,
-		"mode %s, allowed %d, bound %d, gamma %u, hw %u (%u..%u), ui %u/%u, linear %u/%u | "
+		"mode %s, allowed %d, bound %d, gamma %u, dsyp %u, hw %u (%u..%u), ui %u/%u, linear %u/%u | "
 		"hdr cap0 0x%02x cap1 0x%02x cap2 0x%02x ctrl 0x%02x | sets %u (skip %u), restores %u, errors %u | hist",
-		xebl::modeName(fBl.mode), fBlAllowed ? 1 : 0, fBlBound ? 1 : 0, gBlGamma ? 1u : 0u,
+		xebl::modeName(fBl.mode), fBlAllowed ? 1 : 0, fBlBound ? 1 : 0, gBlGamma ? 1u : 0u, fBlDsyp,
 		fBlHw, fBl.hwMin, fBl.hwMax, fBlUi, xebl::kUiMax, fBlLin, xebl::kLinMax,
 		fBlCap0, fBlCap1, fBlCap2, fBlCtrl, fBlSets, fBlSkipped, fBlRestores, fBlErrors);
 	if (n < 0) n = 0;
@@ -2408,6 +2611,10 @@ SYSCTL_PROC(_debug, OID_AUTO, intelxefb_vrr_modes, CTLTYPE_INT | CTLFLAG_RW | CT
             "1 = publish IOFBTimingRange (adaptive sync) for CoreDisplay's 'Variable' refresh modes; takes effect when WindowServer starts");
 SYSCTL_INT(_debug, OID_AUTO, intelxefb_hwcursor, CTLFLAG_RW | CTLFLAG_LOCKED, &gHwCursor, 0,
             "1 = hardware cursor plane (0: declined at the next cursor image, WindowServer draws it; -intelxefb_nohwcursor: never)");
+SYSCTL_INT(_debug, OID_AUTO, intelxefb_rotate, CTLFLAG_RW | CTLFLAG_LOCKED, &gRotate, 0,
+            "1 = advertise kIOScaleCanRotate and accept Metal-composited rotated modes (-intelxefb_norotate: off)");
+SYSCTL_INT(_debug, OID_AUTO, intelxefb_builtin, CTLFLAG_RW | CTLFLAG_LOCKED, &gBuiltInConn, 0,
+            "1 = report kIOConnectionBuiltIn on LNL eDP (-intelxefb_nobuiltin: 0 for diagnostics)");
 static int intelxefb_pm SYSCTL_HANDLER_ARGS;
 SYSCTL_PROC(_debug, OID_AUTO, intelxefb_pm, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, nullptr, 0, intelxefb_pm, "I",
             "read: 1 = pagingState on; write 1 = restore a WindowServer stuck after a wake (paging off, framebuffer powered), "
@@ -3565,7 +3772,7 @@ void IntelXeFramebuffer::cursorWriteLocked()
 	int32_t x = fCurX, y = fCurY;
 	if (fCurSpaceW && fCurSpaceW != fWidth) x = (int32_t)((int64_t)x * (int64_t)fWidth / (int64_t)fCurSpaceW);
 	if (fCurSpaceH && fCurSpaceH != fHeight) y = (int32_t)((int64_t)y * (int64_t)fHeight / (int64_t)fCurSpaceH);
-	const bool show = gHwCursor && fCurHave && fCurVisible && !fCurParked && !fBlanked &&
+	const bool show = gHwCursor && !fCurRotate && fCurHave && fCurVisible && !fCurParked && !fBlanked &&
 	                  x > -(int32_t)kCurDim && y > -(int32_t)kCurDim && x < (int32_t)fWidth && y < (int32_t)fHeight;
 	const uint32_t ctl = show ? MCURSOR_MODE_256_ARGB_AX : 0;
 	if (show && !fCurWm) {
@@ -3594,7 +3801,7 @@ void IntelXeFramebuffer::cursorWriteLocked()
 
 IOReturn IntelXeFramebuffer::setCursorImage(void *cursorImage)
 {
-	if (!fCurReady || !gHwCursor) {
+	if (!fCurReady || !gHwCursor || fCurRotate) {
 		if (fCurLock) { IOSimpleLockLock(fCurLock); fCurHave = false; cursorWriteLocked(); IOSimpleLockUnlock(fCurLock); }
 		return kIOReturnUnsupported;
 	}
@@ -3631,7 +3838,7 @@ IOReturn IntelXeFramebuffer::setCursorState(SInt32 x, SInt32 y, bool visible)
 	fCurX = x; fCurY = y; fCurVisible = visible; fCurMoves++;
 	cursorWriteLocked();
 	IOSimpleLockUnlock(fCurLock);
-	return gHwCursor ? kIOReturnSuccess : kIOReturnUnsupported;
+	return (gHwCursor && !fCurRotate) ? kIOReturnSuccess : kIOReturnUnsupported;
 }
 
 // ---- macOS Adaptive-Sync: programmable timings (v4) ----------------------------------------------------------------
@@ -3656,15 +3863,25 @@ const char *IntelXeFramebuffer::progCheck(const IODetailedTimingInformationV2 &t
 	// clock limit (icl_plane_min_cdclk) does not apply; the sizes stay within what was tested: at most 4096x2304, the
 	// plane scaler's source limit on display 14 (skl_scaler.c), and a factor below 3. WAS (first 0.1.3 builds): the plane
 	// scaler downscaled them, which the display clock held to about 100 Hz.
+	const uint32_t rotFlags = t.scalerFlags & kIOScaleRotateFlags;
+	if (t.horizontalScaledInset || t.verticalScaledInset) return "scaler inset";
+	if (t.scalerFlags & ~(uint32_t)kIOScaleRotateFlags) return "scaler flags";
+	if (rotFlags) {
+		if (!gRotate || !fScalerPublished || fHomeOwned < 0) return "rotation not available";
+		if (!isValidRotateFlags(rotFlags)) return "invalid rotate flags";
+	}
 	if (t.horizontalScaled || t.verticalScaled) {
+		const bool swap = (rotFlags & kIOScaleSwapAxes) != 0;
+		const uint32_t refW = swap ? t.verticalActive : t.horizontalActive;
+		const uint32_t refH = swap ? t.horizontalActive : t.verticalActive;
 		const uint32_t sw = t.horizontalScaled, sh = t.verticalScaled;
-		if (sw != t.horizontalActive || sh != t.verticalActive) {
+		if (sw != refW || sh != refH) {
 			if (!fScalerPublished || fHomeOwned < 0) return "no HiDPI home surface";
-			if (!sw || !sh || (!fIsLnl && (sw < t.horizontalActive || sh < t.verticalActive)) ||
-			    (fIsLnl && (sw < t.horizontalActive / 2 || sh < t.verticalActive / 2))) return "upscaled timing";
-			if (t.horizontalScaledInset || t.verticalScaledInset || t.scalerFlags) return "scaler inset or flags";
-			if (sw > kScalerMaxW || (uint64_t)((sw * 4 + 63) & ~63u) * sh > kHomeMax) return "scaled size above the scaler's";
-			const uint32_t hs = (uint32_t)(((uint64_t)sw << 16) / t.horizontalActive), vs = (uint32_t)(((uint64_t)sh << 16) / t.verticalActive);
+			if (!sw || !sh || (!fIsLnl && (sw < refW || sh < refH)) ||
+			    (fIsLnl && (sw < refW / 2 || sh < refH / 2))) return "upscaled timing";
+			if (sw > kScalerMaxW || sh > kScalerMaxW || (uint64_t)((sw * 4 + 63) & ~63u) * sh > kHomeMax)
+				return "scaled size above the scaler's";
+			const uint32_t hs = (uint32_t)(((uint64_t)sw << 16) / refW), vs = (uint32_t)(((uint64_t)sh << 16) / refH);
 			if (hs >= 0x30000 || vs >= 0x30000) return "downscale of 3 or more";
 			const uint64_t hsc = (hs & ~0xFFFFu) + 2ull * (hs & 0xFFFFu);
 			const uint64_t rateK = ((t.pixelClock / 1000) * hsc * vs + (1ull << 32) - 1) >> 32;
@@ -3694,12 +3911,14 @@ void IntelXeFramebuffer::publishScalerInfo()
 	if (!gHidpi) { removeProperty(kIOFBScalerInfoKey); return; }   // opt-in: intelxefb-hidpi=1
 	if (!fScaling || fHomeOwned < 0 || !fCdclkKhz) { removeProperty(kIOFBScalerInfoKey); FBLOG("scaler: no HiDPI modes (scaling %d, home %d, cdclk %u)", (int)fScaling, fHomeOwned, fCdclkKhz); return; }
 	IODisplayScalerInformation si; bzero(&si, sizeof si);
-	si.scalerFeatures = kIOScaleCanDownSamplePixels | (fIsLnl ? kIOScaleCanUpSamplePixels : 0);
-	// 16:10 panels (2880x1800) need 2400 vertical for 1920x1200@2x (3840x2400 = 36.86 MB <= kHomeMax 37.75 MB)
-	const uint32_t maxH = fIsLnl ? 2400u : kScalerMaxH;
+	si.scalerFeatures = kIOScaleCanDownSamplePixels | (fIsLnl ? kIOScaleCanUpSamplePixels : 0) | (gRotate ? kIOScaleCanRotate : 0);
+	// 16:10 panels (2880x1800) need 2400 vertical for 1920x1200@2x, and up to 4096 vertical for rotated portrait modes
+	const uint32_t maxH = gRotate ? kScalerMaxW : (fIsLnl ? 2400u : kScalerMaxH);
 	si.maxHorizontalPixels = kScalerMaxW; si.maxVerticalPixels = maxH;
 	if (OSData *d = OSData::withBytes(&si, sizeof si)) { setProperty(kIOFBScalerInfoKey, d); d->release(); fScalerPublished = true; }
-	FBLOG("scaler: IOFBScalerInfo published (%s, up to %ux%u)", fIsLnl ? "up+downscale" : "downscale", kScalerMaxW, maxH);
+	if (gRotate) setProperty("IOFBProbeOptions", 0x00000400ull, 32);   // kIOFBSetTransform for MonitorPanel canChangeOrientation
+	else removeProperty("IOFBProbeOptions");
+	FBLOG("scaler: IOFBScalerInfo published (%s%s, up to %ux%u)", fIsLnl ? "up+downscale" : "downscale", gRotate ? "+rotate" : "", kScalerMaxW, maxH);
 }
 
 // The HiDPI home surface: a zeroed display buffer from IntelXe.kext inside the BAR2 window, mapped write-combined and at
@@ -3752,8 +3971,9 @@ IOReturn IntelXeFramebuffer::validateDetailedTiming(void *description, IOByteCou
 	const char *why = progCheck(*t);
 	const uint32_t vt = t->verticalActive + t->verticalBlanking;
 	if (why) {
-		if (fProgRejects++ < 32) FBLOG("timing %ux%u total %ux%u %llu kHz ext %u: refused (%s)", (unsigned)t->horizontalActive,
-		                               (unsigned)t->verticalActive, (unsigned)(t->horizontalActive + t->horizontalBlanking), vt,
+		if (fProgRejects++ < 32) FBLOG("timing %ux%u scaled %ux%u sf 0x%x total %ux%u %llu kHz ext %u: refused (%s)", (unsigned)t->horizontalActive,
+		                               (unsigned)t->verticalActive, (unsigned)t->horizontalScaled, (unsigned)t->verticalScaled,
+		                               (unsigned)t->scalerFlags, (unsigned)(t->horizontalActive + t->horizontalBlanking), vt,
 		                               (unsigned long long)(t->pixelClock / 1000), (unsigned)t->verticalBlankingExtension, why);
 		return kIOReturnUnsupportedMode;
 	}
@@ -3765,16 +3985,21 @@ IOReturn IntelXeFramebuffer::validateDetailedTiming(void *description, IOByteCou
 	if (size == sizeof(IOFBDisplayModeDescription)) {
 		IODisplayModeInformation &info = ((IOFBDisplayModeDescription *)description)->info;
 		const bool scaled = t->horizontalScaled && t->verticalScaled;
-		info.nominalWidth = scaled ? t->horizontalScaled : t->horizontalActive;
-		info.nominalHeight = scaled ? t->verticalScaled : t->verticalActive;
+		const bool rotated = (t->scalerFlags & kIOScaleRotateFlags) != 0;
+		const bool swap = (t->scalerFlags & kIOScaleSwapAxes) != 0;
+		info.nominalWidth = scaled ? t->horizontalScaled : (swap ? t->verticalActive : t->horizontalActive);
+		info.nominalHeight = scaled ? t->verticalScaled : (swap ? t->horizontalActive : t->verticalActive);
 		info.maxDepthIndex = 0;   // one depth: 32-bit direct (getPixelInformation)
-		if (scaled && (t->horizontalScaled != t->horizontalActive || t->verticalScaled != t->verticalActive))
+		if (rotated || (scaled && (t->horizontalScaled != t->horizontalActive || t->verticalScaled != t->verticalActive)))
 			info.flags |= kDisplayModeAcceleratorBackedFlag;
+		if (rotated) info.flags |= kDisplayModeValidForHiResFlag;
 		info.refreshRate = (uint32_t)((t->pixelClock << 16) / ((uint64_t)(t->horizontalActive + t->horizontalBlanking) * vt));
 	}
-	static uint32_t okLogged;
-	if (okLogged++ < 16) FBLOG("timing %ux%u vtotal %u %llu kHz ext %u: accepted", (unsigned)t->horizontalActive, (unsigned)t->verticalActive,
-	                           vt, (unsigned long long)(t->pixelClock / 1000), (unsigned)t->verticalBlankingExtension);
+	static uint32_t okLogged, rotOkLogged;
+	if (okLogged++ < 16 || ((t->scalerFlags & kIOScaleRotateFlags) && rotOkLogged++ < 16))
+		FBLOG("timing %ux%u scaled %ux%u sf 0x%x vtotal %u %llu kHz ext %u: accepted", (unsigned)t->horizontalActive, (unsigned)t->verticalActive,
+		      (unsigned)t->horizontalScaled, (unsigned)t->verticalScaled, (unsigned)t->scalerFlags, vt,
+		      (unsigned long long)(t->pixelClock / 1000), (unsigned)t->verticalBlankingExtension);
 	return kIOReturnSuccess;
 }
 
@@ -4961,6 +5186,8 @@ bool IntelXeFramebuffer::start(IOService *provider)
 	if (intelxeBootArg("IntelXeFB", "-intelxefb_nogamma", dummy, sizeof(dummy))) { fGammaAllowed = false; FBLOG("pipe gamma off by boot-arg"); }
 	if (intelxeBootArg("IntelXeFB", "-intelxefb_novrr", dummy, sizeof(dummy))) { fVrrAllowed = false; FBLOG("VRR off by boot-arg"); }
 	if (intelxeBootArg("IntelXeFB", "-intelxefb_nohwcursor", dummy, sizeof(dummy))) { fCurAllowed = false; FBLOG("hardware cursor off by boot-arg"); }
+	if (intelxeBootArg("IntelXeFB", "-intelxefb_norotate", dummy, sizeof(dummy))) { gRotate = 0; FBLOG("display rotation off by boot-arg"); }
+	if (intelxeBootArg("IntelXeFB", "-intelxefb_nobuiltin", dummy, sizeof(dummy))) { gBuiltInConn = 0; FBLOG("kIOConnectionBuiltIn off by boot-arg"); }
 	{
 		char nv[8];
 		if (intelxeBootArg("IntelXeFB", "-intelxefb_pipeb", dummy, sizeof(dummy)) || (nvramRead("intelxefb-pipeb", nv, sizeof nv) && nv[0] == '1')) {
@@ -5059,6 +5286,7 @@ bool IntelXeFramebuffer::start(IOService *provider)
 	blInit();
 	dmcInit();
 	if (!IOFramebuffer::start(provider)) {
+		blDetachHandler();
 		guardAbandon(); fGuardStage = 0;
 		if (fGuardCall) { thread_call_cancel(fGuardCall); while (!thread_call_free(fGuardCall)) { thread_call_cancel(fGuardCall); IOSleep(5); } fGuardCall = nullptr; }
 		OSSafeReleaseNULL(fMMIO); fRegs = nullptr;
@@ -5132,7 +5360,7 @@ bool IntelXeFramebuffer::start(IOService *provider)
 	sysctl_register_oid(&sysctl__debug_intelxefb_vrr); sysctl_register_oid(&sysctl__debug_intelxefb_vrr_vbl);
 	sysctl_register_oid(&sysctl__debug_intelxefb_vrr_tick_us); sysctl_register_oid(&sysctl__debug_intelxefb_vrr_lfc); sysctl_register_oid(&sysctl__debug_intelxefb_vrr_pace_lo_pct); sysctl_register_oid(&sysctl__debug_intelxefb_vrr_pace_hi_pct);
 	sysctl_register_oid(&sysctl__debug_intelxefb_vrrlog_on); sysctl_register_oid(&sysctl__debug_intelxefb_vrrlog);
-	sysctl_register_oid(&sysctl__debug_intelxefb_vrrinfo); sysctl_register_oid(&sysctl__debug_intelxefb_vbl_precise); sysctl_register_oid(&sysctl__debug_intelxefb_vrr_floor_hz); sysctl_register_oid(&sysctl__debug_intelxefb_dpms); sysctl_register_oid(&sysctl__debug_intelxefb_hwcursor); sysctl_register_oid(&sysctl__debug_intelxefb_vrr_modes); sysctl_register_oid(&sysctl__debug_intelxefb_irq);
+	sysctl_register_oid(&sysctl__debug_intelxefb_vrrinfo); sysctl_register_oid(&sysctl__debug_intelxefb_vbl_precise); sysctl_register_oid(&sysctl__debug_intelxefb_vrr_floor_hz); sysctl_register_oid(&sysctl__debug_intelxefb_dpms); sysctl_register_oid(&sysctl__debug_intelxefb_hwcursor); sysctl_register_oid(&sysctl__debug_intelxefb_rotate); sysctl_register_oid(&sysctl__debug_intelxefb_builtin); sysctl_register_oid(&sysctl__debug_intelxefb_vrr_modes); sysctl_register_oid(&sysctl__debug_intelxefb_irq);
 	sysctl_register_oid(&sysctl__debug_intelxefb_pm); sysctl_register_oid(&sysctl__debug_intelxefb_pminfo); sysctl_register_oid(&sysctl__debug_intelxefb_pm_guard);
 	sysctl_register_oid(&sysctl__debug_intelxefb_hpd); sysctl_register_oid(&sysctl__debug_intelxefb_hpdinfo);
 	sysctl_register_oid(&sysctl__debug_intelxefb_pipeb_mode); sysctl_register_oid(&sysctl__debug_intelxefb_pipeb_plan);   // read only
@@ -5252,7 +5480,7 @@ void IntelXeFramebuffer::stop(IOService *provider)
 		sysctl_unregister_oid(&sysctl__debug_intelxefb_vrr); sysctl_unregister_oid(&sysctl__debug_intelxefb_vrr_vbl);
 		sysctl_unregister_oid(&sysctl__debug_intelxefb_vrr_tick_us); sysctl_unregister_oid(&sysctl__debug_intelxefb_vrr_lfc); sysctl_unregister_oid(&sysctl__debug_intelxefb_vrr_pace_lo_pct); sysctl_unregister_oid(&sysctl__debug_intelxefb_vrr_pace_hi_pct);
 		sysctl_unregister_oid(&sysctl__debug_intelxefb_vrrlog_on); sysctl_unregister_oid(&sysctl__debug_intelxefb_vrrlog);
-		sysctl_unregister_oid(&sysctl__debug_intelxefb_vrrinfo); sysctl_unregister_oid(&sysctl__debug_intelxefb_vbl_precise); sysctl_unregister_oid(&sysctl__debug_intelxefb_vrr_floor_hz); sysctl_unregister_oid(&sysctl__debug_intelxefb_dpms); sysctl_unregister_oid(&sysctl__debug_intelxefb_hwcursor); sysctl_unregister_oid(&sysctl__debug_intelxefb_vrr_modes); sysctl_unregister_oid(&sysctl__debug_intelxefb_irq);
+		sysctl_unregister_oid(&sysctl__debug_intelxefb_vrrinfo); sysctl_unregister_oid(&sysctl__debug_intelxefb_vbl_precise); sysctl_unregister_oid(&sysctl__debug_intelxefb_vrr_floor_hz); sysctl_unregister_oid(&sysctl__debug_intelxefb_dpms); sysctl_unregister_oid(&sysctl__debug_intelxefb_hwcursor); sysctl_unregister_oid(&sysctl__debug_intelxefb_rotate); sysctl_unregister_oid(&sysctl__debug_intelxefb_builtin); sysctl_unregister_oid(&sysctl__debug_intelxefb_vrr_modes); sysctl_unregister_oid(&sysctl__debug_intelxefb_irq);
 		sysctl_unregister_oid(&sysctl__debug_intelxefb_pm); sysctl_unregister_oid(&sysctl__debug_intelxefb_pminfo); sysctl_unregister_oid(&sysctl__debug_intelxefb_pm_guard);
 		sysctl_unregister_oid(&sysctl__debug_intelxefb_hpd); sysctl_unregister_oid(&sysctl__debug_intelxefb_hpdinfo);
 		sysctl_unregister_oid(&sysctl__debug_intelxefb_pipeb_mode); sysctl_unregister_oid(&sysctl__debug_intelxefb_pipeb_plan);

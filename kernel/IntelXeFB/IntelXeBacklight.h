@@ -244,6 +244,29 @@ static inline uint16_t perceptualToHw(const Plan &p, uint32_t slider)
 	return hw > p.hwMax ? p.hwMax : (uint16_t)hw;
 }
 
+// Perceptual macOS "brightness" slider [0..kUiMax] -> linear luminance [0..kLinMax] (x^2.2 when gamma=true).
+static inline uint32_t uiToLinear(uint32_t ui, bool gamma)
+{
+	if (ui == 0) return 0;
+	if (ui >= kUiMax) return kLinMax;
+	const uint32_t x = ui << 6;
+	if (!gamma) return x;
+	const uint32_t lin = gamma22Forward(x);
+	return lin ? lin : 1u;   // non-zero UI slider must never map to 0 (backlight off)
+}
+
+// Linear luminance [0..kLinMax] -> perceptual macOS "brightness" slider [0..kUiMax] (x^(1/2.2) when gamma=true).
+static inline uint32_t linearToUi(uint32_t lin, bool gamma)
+{
+	if (lin == 0) return 0;
+	if (lin >= kLinMax) return kUiMax;
+	const uint32_t x = gamma ? gamma22Inverse(lin) : lin;
+	uint32_t ui = (x + 32u) >> 6;
+	if (ui == 0) ui = 1u;
+	if (ui > kUiMax) ui = kUiMax;
+	return ui;
+}
+
 // Perceptual macOS "brightness" slider [0..kUiMax] -> hardware level [0, hwMin..hwMax].
 static inline uint16_t uiToHw(const Plan &p, uint32_t ui)
 {
