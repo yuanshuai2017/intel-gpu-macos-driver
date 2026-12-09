@@ -89,6 +89,22 @@ int main()
 	CHECK(hwToLinear(p, p.hwMax) == kLinMax, "hw=max -> linear=65536");
 	CHECK(linearToHw(p, 32768) >= 250u && linearToHw(p, 32768) <= 265u, "raw linear 50% (32768) ~= 259 nits");
 
+	// 5b. Bidirectional brightness-probe <-> linear-brightness-probe conversion checks
+	CHECK(uiToLinear(0, true) == 0u && linearToUi(0, true) == 0u, "probe zero <-> zero");
+	CHECK(uiToLinear(kUiMax, true) == kLinMax && linearToUi(kLinMax, true) == kUiMax, "probe max <-> max");
+	CHECK(uiToLinear(1, true) >= 1u, "non-zero ui never maps to 0 linear");
+	CHECK(uiToLinear(512, true) == 14263u, "50% perceptual ui -> 21.76% linear (14263)");
+	CHECK(linearToUi(14263u, true) == 512u, "21.76% linear -> 50% perceptual ui");
+	CHECK(linearToHw(p, uiToLinear(512, true)) == uiToHw(p, 512), "probe->linearToHw matches uiToHw at 50%");
+	CHECK(linearToHw(p, uiToLinear(64, true)) == uiToHw(p, 64), "probe->linearToHw matches uiToHw at 1/16");
+	CHECK(linearToUi(17649u, true) >= 560u && linearToUi(17649u, true) <= 570u, "boot 0.269 linear -> ~55% slider");
+	CHECK(linearToUi(25212u, true) >= 660u && linearToUi(25212u, true) <= 670u, "indoor 0.385 linear -> ~65% slider");
+	CHECK(uiToLinear(512, false) == 32768u && linearToUi(32768u, false) == 512u, "gamma=0 is 1:1");
+	for (uint32_t u = 16; u <= kUiMax; u += 16) {
+		const uint32_t rt = linearToUi(uiToLinear(u, true), true);
+		CHECK(rt + 1u >= u && rt <= u + 1u, "ui -> linear -> ui round-trips within +-1");
+	}
+
 	// 6. Intel HDR Nits payload encoding (little-endian LSB, MSB)
 	uint8_t buf[2] = {};
 	CHECK(encodePayload(p, 507, buf) == 2u && buf[0] == 0xFB && buf[1] == 0x01, "507 nits -> FB 01");
