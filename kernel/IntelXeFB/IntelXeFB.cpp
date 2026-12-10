@@ -5610,7 +5610,7 @@ class IntelXeFramebufferPipe : public IntelXeFramebuffer {
 	int bNumModes = 0;
 	IODisplayModeID bMode = intelxeplan::kSecondModeOffline;
 	struct BProg { IODisplayModeID id; IODetailedTimingInformationV2 t; int rateIdx; };
-	static constexpr int kMaxBProg = 128;
+	static constexpr int kMaxBProg = 512;   // matches Pipe A kMaxProg: high-refresh monitors (6+ rates) + HiDPI exceed 128 timings
 	BProg bProg[kMaxBProg] = {};
 	int bNumProg = 0;
 	bool bRangePublished = false;
