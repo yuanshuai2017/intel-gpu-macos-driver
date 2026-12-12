@@ -1485,9 +1485,10 @@ bool NVResource::addToAperture()
 {
     NVVidMemory *m = nvres_vidmem(this);
     if (fApLogged < 4) { fApLogged++;
-        ALOG("NVResource::addToAperture -> true (vidmem %p phys 0x%llx %llu bytes, already in BAR1)",
-             m, m ? m->fPhys : 0ull, m ? m->fBytes : 0ull); }
-    return m && m->fPhys && m->fBytes;
+        ALOG("NVResource::addToAperture -> true (vidmem %p phys 0x%llx %llu bytes%s)",
+             m, m ? m->fPhys : 0ull, m ? m->fBytes : 0ull,
+             (m && m->fIsIomd) ? ", scattered IOMD" : ", already in BAR1"); }
+    return m && ((m->fIsIomd && m->fRmHandle) || m->fPhys) && m->fBytes;
 }
 
 void NVResource::removeFromAperture() { }
@@ -1501,8 +1502,20 @@ void *NVResource::getApertureMemoryDescriptor(unsigned long long *a0)
                  "(sysctl debug.nvaccelfb=4 opens it)"); }
         return nullptr;
     }
-    if (fApDesc) return fApDesc;
     NVVidMemory *m = nvres_vidmem(this);
+    if (m && m->fIsIomd && m->fRmHandle && m->fBytes) {
+        IOMemoryDescriptor *d = (IOMemoryDescriptor *)m->fRmHandle;
+        if (fApDesc != d) {
+            if (fApDesc) fApDesc->release();
+            d->retain();
+            fApDesc = d;
+            if (fApLogged < 8) { fApLogged++;
+                ALOG("NVResource::getApertureMemoryDescriptor -> %p over scattered SYSMEM IOMD (%llu bytes), offset 0",
+                     d, m->fBytes); }
+        }
+        return fApDesc;
+    }
+    if (fApDesc) return fApDesc;
     if (!m || !m->fPhys || !m->fBytes) {
         if (fApLogged < 8) { fApLogged++;
             ALOG("NVResource::getApertureMemoryDescriptor: no BAR1-backed vidmem at +0x88 (mem %p)", m); }
@@ -1565,9 +1578,9 @@ bool NVVidMemory::allocPhysical()
     if (!NVAccel::gAccel) { ALOG("NVVidMemory::allocPhysical(%p): no accelerator", this); return false; }
     if (fParkHandle) {
         if (fParkBytes >= want) {
-            fRmHandle = fParkHandle; fKva = fParkKva; fPhys = fParkPhys; fBytes = fParkBytes; fAllocationCookie = fParkCookie;
-            fParkHandle = nullptr; fParkKva = nullptr; fParkPhys = fParkBytes = fParkCookie = 0;
-            *(volatile unsigned long long *)((unsigned char *)this + 0xc8) = fPhys;
+            fRmHandle = fParkHandle; fKva = fParkKva; fPhys = fParkPhys; fBytes = fParkBytes; fAllocationCookie = fParkCookie; fIsIomd = fParkIsIomd;
+            fParkHandle = nullptr; fParkKva = nullptr; fParkPhys = fParkBytes = fParkCookie = 0; fParkIsIomd = false;
+            *(volatile unsigned long long *)((unsigned char *)this + 0xc8) = fIsIomd ? 0 : fPhys;
             OSAddAtomic64(1, &gCntVmUnparked);
             return true;
         }
@@ -1578,8 +1591,12 @@ bool NVVidMemory::allocPhysical()
     for (unsigned i = 0; i < sizeof r; i++) ((volatile unsigned char *)&r)[i] = 0;
     r.version = NVRM_VRAM_ABI_VERSION;
     r.size    = want;
+#ifdef NMX_ACCEL
+    r.flags   = NVRM_VRAM_FLAG_ALLOW_IOMD;
+#endif
     IOReturn ret = NVAccel::gAccel->askFramebufferForVram(&r, true);
-    if (ret != kIOReturnSuccess || !r.handle || !r.phys) {
+    const bool isIomd = (r.flags & NVRM_VRAM_FLAG_IS_IOMD) != 0;
+    if (ret != kIOReturnSuccess || !r.handle || (!isIomd && !r.phys)) {
         // A full BAR1 window refuses every frame (~100/s on a 256 MB BAR1, a third of everything the machine logs:
         // #387). Same throttle as the framebuffer's nvAllocVram: the first eight, then every 256th with the count;
         // debug.nvaccel_vm_refused keeps the exact total.
@@ -1595,11 +1612,11 @@ bool NVVidMemory::allocPhysical()
                  (long long)(gCntVmParked - gCntVmUnparked - gCntVmParkReleased));
         return false;
     }
-    fRmHandle = r.handle; fKva = r.kva; fPhys = r.phys; fBytes = r.actualSize; fAllocationCookie = r.allocationCookie;
+    fRmHandle = r.handle; fKva = r.kva; fPhys = isIomd ? 0 : r.phys; fBytes = r.actualSize; fAllocationCookie = r.allocationCookie; fIsIomd = isIomd;
     OSAddAtomic64(1, &gCntVmAlloc); OSAddAtomic64((SInt64)fBytes, &gCntVmAllocBytes);
-    *(volatile unsigned long long *)((unsigned char *)this + 0xc8) = fPhys;
-    ALOGV("NVVidMemory::allocPhysical(%p): %llu bytes of REAL VRAM -- phys 0x%llx kva %p [BAR1 %llu]",
-         this, fBytes, fPhys, fKva, r.mappedTotal);
+    *(volatile unsigned long long *)((unsigned char *)this + 0xc8) = fIsIomd ? 0 : fPhys;
+    ALOGV("NVVidMemory::allocPhysical(%p): %llu bytes of %s -- phys 0x%llx kva %p [BAR1 %llu]",
+         this, fBytes, isIomd ? "SCATTERED SYSMEM" : "REAL VRAM", fPhys, fKva, r.mappedTotal);
     return true;
 }
 
@@ -1607,7 +1624,7 @@ void NVVidMemory::deallocPhysical()
 {
     if (fScanout) {
         ALOG("NVVidMemory::deallocPhysical(%p): SCANOUT -- not ours to free, only forgetting it", this);
-        fPhys = 0; fBytes = 0; fScanout = false;
+        fPhys = 0; fBytes = 0; fScanout = false; fIsIomd = false;
         *(volatile unsigned long long *)((unsigned char *)this + 0xc8) = 0;
         return;
     }
@@ -1625,12 +1642,12 @@ void NVVidMemory::deallocPhysical()
     // surface keeps the memory the plugin draws into. It is released when the resource goes away or outgrows it.
     if (gVmSticky) {
         releaseParked();
-        fParkHandle = fRmHandle; fParkKva = fKva; fParkPhys = fPhys; fParkBytes = fBytes; fParkCookie = fAllocationCookie;
+        fParkHandle = fRmHandle; fParkKva = fKva; fParkPhys = fPhys; fParkBytes = fBytes; fParkCookie = fAllocationCookie; fParkIsIomd = fIsIomd;
         OSAddAtomic64(1, &gCntVmParked);
     } else {
         releaseVram(fRmHandle, fKva, fBytes, fAllocationCookie);
     }
-    fRmHandle = nullptr; fKva = nullptr; fPhys = 0; fBytes = 0; fAllocationCookie = 0;
+    fRmHandle = nullptr; fKva = nullptr; fPhys = 0; fBytes = 0; fAllocationCookie = 0; fIsIomd = false;
     *(volatile unsigned long long *)((unsigned char *)this + 0xc8) = 0;
 }
 
@@ -1647,7 +1664,7 @@ void NVVidMemory::releaseParked()
 {
     if (!fParkHandle) return;
     releaseVram(fParkHandle, fParkKva, fParkBytes, fParkCookie);
-    fParkHandle = nullptr; fParkKva = nullptr; fParkPhys = fParkBytes = fParkCookie = 0;
+    fParkHandle = nullptr; fParkKva = nullptr; fParkPhys = fParkBytes = fParkCookie = 0; fParkIsIomd = false;
     OSAddAtomic64(1, &gCntVmParkReleased);
 }
 
@@ -1658,7 +1675,7 @@ void NVVidMemory::free()
 #endif
     if (fRmHandle && !fScanout) {
         releaseVram(fRmHandle, fKva, fBytes, fAllocationCookie);
-        fRmHandle = nullptr; fKva = nullptr; fPhys = 0; fBytes = 0; fAllocationCookie = 0;
+        fRmHandle = nullptr; fKva = nullptr; fPhys = 0; fBytes = 0; fAllocationCookie = 0; fIsIomd = false;
     }
     releaseParked();
     IOAccelVidMemory::free();

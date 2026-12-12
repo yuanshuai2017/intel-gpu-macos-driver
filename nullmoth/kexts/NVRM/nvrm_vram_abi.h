@@ -14,6 +14,10 @@
 
 #define NVRM_VRAM_BAR1_BUDGET (192ull * 1024ull * 1024ull)
 
+/* NVRMVramRequest::flags (ABI v2, backward compatible: old callers pass 0) */
+#define NVRM_VRAM_FLAG_ALLOW_IOMD (1u << 0) /* caller accepts a prepared (possibly non-contiguous) IOMemoryDescriptor* in handle */
+#define NVRM_VRAM_FLAG_IS_IOMD    (1u << 1) /* callee returned a prepared IOMemoryDescriptor* in handle */
+
 struct NVRMVramRequest {
     unsigned int       version;
     unsigned int       flags;

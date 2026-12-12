@@ -81,6 +81,11 @@ public:
     unsigned long long fPhys     = 0;
     unsigned long long fBytes    = 0;
     bool fScanout = false;
+    // IntelXeFB scattered SYSMEM backing (NVRM_VRAM_FLAG_IS_IOMD): fRmHandle is a prepared IOBufferMemoryDescriptor*
+    // (allocated without kIOMemoryPhysicallyContiguous so long-uptime RAM fragmentation cannot fail allocPhysical).
+    // fKva is its virtually contiguous kernel mapping; fPhys and *(this + 0xc8) stay 0 so nothing treats it as one run.
+    bool fIsIomd = false;
+    bool fParkIsIomd = false;
     // B580 VRAM-shared IOSurfaces (gpuperf): the IntelXe.kext registry entry this vidmem adopted (one reference), or null.
     // fRmHandle is the same pointer (so "backed" checks hold), fPhys and fKva stay 0: the VRAM has no CPU address.
     void *fIntelXe = nullptr;
@@ -97,7 +102,17 @@ public:
 
     uint64_t getPhysicalSegment(unsigned long long a0, unsigned long long* a1) APPLE_KEXT_OVERRIDE {
         const unsigned long long total = *(const volatile unsigned long long *)((const unsigned char *)this + 0x40);
-        if (!fPhys || fIntelXe || a0 >= total) { if (a1) *a1 = 0; return 0; }
+        if (fIntelXe || a0 >= total) { if (a1) *a1 = 0; return 0; }
+        if (fIsIomd && fRmHandle) {
+            IOMemoryDescriptor *md = (IOMemoryDescriptor *)fRmHandle;
+            IOByteCount segLen = 0;
+            addr64_t p = md->getPhysicalSegment((IOByteCount)a0, &segLen, kIOMemoryMapperNone);
+            if (!p || !segLen) { if (a1) *a1 = 0; return 0; }
+            if (a0 + segLen > total) segLen = (IOByteCount)(total - a0);
+            if (a1) *a1 = segLen;
+            return p;
+        }
+        if (!fPhys) { if (a1) *a1 = 0; return 0; }
         if (a1) *a1 = total - a0;
         return fPhys + a0;
     }

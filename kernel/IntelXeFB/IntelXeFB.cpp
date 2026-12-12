@@ -305,6 +305,8 @@ struct NVRMVramRequest {
 	unsigned int width, height, pitch;
 	unsigned long long allocationCookie;
 };
+constexpr unsigned int kNvrmVramFlagAllowIomd = 1u << 0;
+constexpr unsigned int kNvrmVramFlagIsIomd    = 1u << 1;
 // NMXAccel -> IntelXeFB "nmxScanout" (callPlatformFunction p1), frame path stage 3: the plane flips to WindowServer's frame
 // in a VRAM buffer (pinned by IntelXe.kext, "intelxeScanoutPin") instead of NMXAccel copying it into the firmware's surface.
 //   op 0 map    dpa/size/width/height/pitch in, ggtt/gen out: map the buffer at a free scan-out slot of the GGTT
@@ -1794,22 +1796,54 @@ public:
 			r->width = fModeW; r->height = fModeH; r->pitch = fModeRB;
 			return kIOReturnSuccess;
 		}
-		// nullmoth's "VRAM" for WindowServer's surfaces (NVVidMemory::allocPhysical). Nothing on the B580 reads these:
-		// the plugin renders through its own Vulkan memory and the display pipe copies frames with the CPU, so wired,
-		// physically contiguous system memory stands in (the accelerator describes it with one physical range). Without
-		// it the surfaces had no CPU mapping and WindowServer's full-screen surface never prepared.
+		// nullmoth's "VRAM" for WindowServer's surfaces (NVVidMemory::allocPhysical). Nothing on the GPU reads these:
+		// the plugin renders through its own Vulkan memory and the display pipe copies frames with the CPU. When the
+		// caller advertises kNvrmVramFlagAllowIomd (updated NMXAccel), allocate non-contiguous wired system memory so
+		// long-uptime RAM fragmentation can never fail 20 MB+ allocations (e.g. lock-screen / display-sleep hang at
+		// PMRD 0x31). Emergency A/B fallback: boot-arg -intelxefb_contig_vram forces legacy contiguous allocation.
 		if (fn && fn->isEqualTo("nvAllocVram")) {
 			NVRMVramRequest *r = (NVRMVramRequest *)p1;
 			if (!r || r->version != 2 || !r->size) return kIOReturnBadArgument;
+			static int sForceContig = -1;
+			if (sForceContig < 0) {
+				int dummy = 0;
+				sForceContig = PE_parse_boot_argn("-intelxefb_contig_vram", &dummy, sizeof dummy) ? 1 : 0;
+			}
+			const bool allowIomd = !sForceContig && ((r->flags & kNvrmVramFlagAllowIomd) != 0);
 			mach_vm_size_t len = (r->size + 0xFFFF) & ~0xFFFFull;
-			IOBufferMemoryDescriptor *b = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(kernel_task,
-				kIODirectionInOut | kIOMemoryPhysicallyContiguous, len, 0x0000FFFFFFFFF000ull);
-			if (!b) { FBLOG("nvAllocVram: %llu bytes: no contiguous memory", (unsigned long long)len); return kIOReturnNoMemory; }
-			b->prepare();
-			bzero(b->getBytesNoCopy(), (size_t)len);
-			r->handle = b; r->kva = b->getBytesNoCopy(); r->phys = b->getPhysicalSegment(0, nullptr, kIOMemoryMapperNone);
+			IOBufferMemoryDescriptor *b = allowIomd
+				? IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task,
+					kIODirectionInOut | kIOMemoryKernelUserShared, len, PAGE_SIZE)
+				: IOBufferMemoryDescriptor::inTaskWithPhysicalMask(kernel_task,
+					kIODirectionInOut | kIOMemoryPhysicallyContiguous, len, 0x0000FFFFFFFFF000ull);
+			if (!b) {
+				FBLOG("nvAllocVram: %llu bytes: %s", (unsigned long long)len,
+				      allowIomd ? "no system memory" : "no contiguous memory");
+				return kIOReturnNoMemory;
+			}
+			if (b->prepare() != kIOReturnSuccess) {
+				b->release();
+				FBLOG("nvAllocVram: %llu bytes: prepare failed", (unsigned long long)len);
+				return kIOReturnNoMemory;
+			}
+			void *kva = b->getBytesNoCopy();
+			if (!kva) {
+				b->complete(); b->release();
+				FBLOG("nvAllocVram: %llu bytes: no kernel mapping", (unsigned long long)len);
+				return kIOReturnNoMemory;
+			}
+			bzero(kva, (size_t)len);
+			r->handle = b; r->kva = kva;
+			r->phys = allowIomd ? 0 : b->getPhysicalSegment(0, nullptr, kIOMemoryMapperNone);
+			if (allowIomd) r->flags |= kNvrmVramFlagIsIomd;
 			r->actualSize = len; r->allocationCookie = 0;
 			r->mappedTotal = (unsigned long long)OSAddAtomic64((SInt64)len, &fVramBytes) + len;
+			if (allowIomd) {
+				static volatile SInt32 sIomdLogs = 0;
+				if (OSIncrementAtomic(&sIomdLogs) < 6)
+					FBLOG("nvAllocVram: %llu KB scattered SYSMEM (total %llu KB)",
+					      (unsigned long long)(len >> 10), (unsigned long long)(r->mappedTotal >> 10));
+			}
 			return kIOReturnSuccess;
 		}
 		// Stage 4: NMXAccel's display pipe hands over the pipe gamma table a transaction carried (CoreDisplay's EOTF /
