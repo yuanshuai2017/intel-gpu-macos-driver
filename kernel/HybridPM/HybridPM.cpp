@@ -34,7 +34,9 @@
 #include <Headers/kern_patcher.hpp>
 #include <IOKit/IOLib.h>
 #include <IOKit/IOMemoryDescriptor.h>
+#include <IOKit/IOMessage.h>
 #include <IOKit/pci/IOPCIDevice.h>
+#include <IOKit/pwr_mgt/RootDomain.h>
 #include <kern/thread_call.h>
 #include <sys/sysctl.h>
 
@@ -68,10 +70,19 @@ static inline bool rdmsrSafe(uint32_t m, uint64_t &out) {
 static inline uint64_t rdmsrOrZero(uint32_t m) { uint64_t v = 0; rdmsrSafe(m, v); return v; }
 
 static int enabled, hwpOn = 1, autonomous = 1, eppOverride = 0, eetOff = 1, route, applied;
+static int respectLpm = 1;
+static int autoProfile = 0, acEpp = 64, battEpp = 96, acEetOff = 1, battEetOff = 0, powerAc = -1;
+static int d3Npu = 0, d3Ish = 0;
+static uint16_t savedNpuCmd = 0, savedIshCmd = 0;
+static bool hasSavedNpuCmd = false, hasSavedIshCmd = false;
 static uint8_t coreType[MaxCpus];   // CPUID 0x1A EAX[31:24]: 0x40 Core, 0x20 Atom; 0 = not seen yet
+static uint8_t lastXcpmMax[MaxCpus], lastXcpmDes[MaxCpus], lastWrittenMax[MaxCpus];   // raw XCPM ratios & our last written HWP max
 static mach_vm_address_t orgSetRatio;
 static uint32_t cpuModel;
 static char why[96] = "not checked";   // debug.hybridpm.why
+static thread_call_t profileSyncCall;
+static IONotifier *psMatchNotifier, *psInterestNotifier, *rdInterestNotifier;
+static volatile SInt32 psRegistered, wakeRestorePending;
 
 // ─── CPU guard ───────────────────────────────────────────────────────────────────────────────────────────────────
 // The ADL/RPL P-core scale (pScale 78741) is Linux intel_pstate's HYBRID_SCALING_FACTOR_ADL, which its
@@ -139,7 +150,9 @@ static bool cpuSupported() {
 }
 
 // ─── HWP request ─────────────────────────────────────────────────────────────────────────────────────────────────
-static void convertHwpOne(void *) {
+// arg != nullptr means called right after XCPM wrote raw 100 MHz ratios (setRatio or initial apply);
+// arg == nullptr means re-applying knobs (EPP/autonomous/respect_lpm) without re-scaling already-converted ratios.
+static void convertHwpOne(void *arg) {
 	if (!enabled || !(rdmsr64(0x770) & 1)) return;
 	if (!hwpOn && !autonomous && eppOverride < 0) return;
 	const int cpu = cpuNumber();
@@ -147,6 +160,8 @@ static void convertHwpOne(void *) {
 	if (!coreType[cpu]) coreType[cpu] = (uint8_t)(cpuidEax(0x1A) >> 24);
 	const uint64_t v = rdmsr64(0x774);
 	uint64_t nv = v;
+	bool fromXcpm = arg != nullptr;
+	bool hadPkgBit = false;
 	// On laptop SMBIOSes (e.g. MacBookPro16,2 on Lunar Lake), XCPM writes IA32_HWP_REQUEST with bit 42
 	// (Package_Control) set and puts the request in IA32_HWP_REQUEST_PKG (0x772). A single package request
 	// cannot express different P-core and E-core HWP scales/ceilings, and pins all cores to XCPM's shared
@@ -158,19 +173,39 @@ static void convertHwpOne(void *) {
 			uint64_t pkg = 0;
 			if (rdmsrSafe(0x772, pkg)) nv = (nv & ~0xFFFFFFFFULL) | (pkg & 0xFFFFFFFFULL);
 		}
+		fromXcpm = true;
+		hadPkgBit = true;
 	}
 	const uint32_t hi = (uint32_t)rdmsr64(0x771) & 0xff;
+	const uint32_t minReq = (uint32_t)(nv & 0xff);
+	const uint32_t curMax = (uint32_t)(nv >> 8) & 0xff;
+	const uint32_t curDes = (uint32_t)(nv >> 16) & 0xff;
+	if (hadPkgBit || (fromXcpm && curMax && curMax != lastWrittenMax[cpu])) {
+		if (curMax) lastXcpmMax[cpu] = (uint8_t)curMax;
+		lastXcpmDes[cpu] = (uint8_t)curDes;
+	}
+	const uint32_t rawMax = lastXcpmMax[cpu] ? lastXcpmMax[cpu] : curMax;
+	const uint32_t rawDes = lastXcpmMax[cpu] ? lastXcpmDes[cpu] : curDes;
 	const uint32_t scale = coreType[cpu] == 0x40 ? pScale : coreType[cpu] == 0x20 ? eScale : 0;
 	if (hwpOn && scale) {
-		// max -> the core's highest (the turbo ratio table still applies), desired -> HWP units
-		const uint32_t max = (uint32_t)(nv >> 8) & 0xff, des = (uint32_t)(nv >> 16) & 0xff;
+		// Convert XCPM's 100 MHz max/desired to HWP units. With respectLpm=1, Low Power Mode caps (e.g. 24 -> 28 on LNL)
+		// apply to P-cores too while normal max (45 -> 52) still reaches hardware highest.
 		auto toHwp = [&](uint32_t ratio) { uint32_t p = (ratio * 100000 + scale / 2) / scale; return p > hi ? hi : p; };
-		if (max && hi > max)
-			nv = (nv & ~0xFFFF00ULL) | ((uint64_t)hi << 8) | ((uint64_t)(des ? toHwp(des) : 0) << 16);
+		if (rawMax && hi) {
+			uint32_t targetMax = respectLpm ? toHwp(rawMax) : (hi > rawMax ? hi : rawMax);
+			if (targetMax < minReq) targetMax = minReq;
+			const uint32_t targetDes = rawDes ? toHwp(rawDes) : 0;
+			nv = (nv & ~0xFFFF00ULL) | ((uint64_t)targetMax << 8) | ((uint64_t)targetDes << 16);
+			lastWrittenMax[cpu] = (uint8_t)targetMax;
+		}
 	} else if (hwpOn && hi) {
 		// Clamp non-scaled E-core max (e.g. LNL Skymont hi=35) to hardware highest when XCPM wrote P-core max (45).
-		const uint32_t max = (uint32_t)(nv >> 8) & 0xff;
-		if (max > hi) nv = (nv & ~0xFF00ULL) | ((uint64_t)hi << 8);
+		if (rawMax) {
+			uint32_t targetMax = rawMax > hi ? hi : rawMax;
+			if (targetMax < minReq) targetMax = minReq;
+			nv = (nv & ~0xFF00ULL) | ((uint64_t)targetMax << 8);
+			lastWrittenMax[cpu] = (uint8_t)targetMax;
+		}
 	}
 	if (autonomous) nv &= ~0xFF0000ULL;
 	if (eppOverride >= 0) nv = (nv & ~0xFF000000ULL) | ((uint64_t)(eppOverride > 255 ? 255 : eppOverride) << 24);
@@ -179,11 +214,11 @@ static void convertHwpOne(void *) {
 
 static uint64_t setRatio(uint64_t ratio, uint64_t a1, uint64_t a2, uint64_t a3) {   // Apple uses only edi
 	const uint64_t r = FunctionCast(setRatio, orgSetRatio)(ratio, a1, a2, a3);
-	convertHwpOne(nullptr);
+	convertHwpOne((void *)1);
 	return r;
 }
 
-// ─── energy-efficient turbo ──────────────────────────────────────────────────────────────────────────────────────
+// ─── energy-efficient turbo & AC/Battery auto profile ────────────────────────────────────────────────────────────
 static void eetOne(void *on) {
 	uint64_t v = 0;
 	if (!rdmsrSafe(0x1FC, v)) return;
@@ -191,16 +226,165 @@ static void eetOne(void *on) {
 	if (want != v) wrmsr64(0x1FC, want);
 }
 
+static bool readExternalConnected(IOService *svc, int &outAc) {
+	if (!svc) return false;
+	OSObject *prop = svc->copyProperty("ExternalConnected");
+	if (!prop) return false;
+	auto *b = OSDynamicCast(OSBoolean, prop);
+	const bool ok = b != nullptr;
+	if (ok) outAc = b->isTrue() ? 1 : 0;
+	prop->release();
+	return ok;
+}
+
+static uint8_t findPciPmCap(IOPCIDevice *d) {
+	if (!d) return 0;
+	const uint16_t st = d->configRead16(0x06);
+	if (st == 0xFFFFU || !(st & 0x0010U)) return 0;
+	uint8_t cap = (uint8_t)(d->configRead8(0x34) & 0xFCU);
+	for (int i = 0; i < 48 && cap >= 0x40; i++) {
+		const uint8_t id = d->configRead8(cap);
+		if (id == 0x01U) return cap;
+		const uint8_t next = (uint8_t)(d->configRead8(cap + 1) & 0xFCU);
+		if (!next || next == cap) break;
+		cap = next;
+	}
+	return 0;
+}
+
+static int setPciDeviceD3(uint8_t targetDev, uint8_t targetFn, uint16_t expectedDid, bool enableD3,
+                          uint16_t &savedCmd, bool &hasSavedCmd, const char *label) {
+	OSIterator *it = IOService::getMatchingServices(IOService::serviceMatching("IOPCIDevice"));
+	if (!it) return ENODEV;
+	int err = ENODEV;
+	while (auto *o = it->getNextObject()) {
+		auto *d = OSDynamicCast(IOPCIDevice, o);
+		if (!d || d->getBusNumber() != 0) continue;
+		if (d->getDeviceNumber() != targetDev || d->getFunctionNumber() != targetFn) continue;
+		const uint16_t vid = d->configRead16(0x00), did = d->configRead16(0x02);
+		if (vid != 0x8086U || did != expectedDid) { err = ENODEV; break; }
+		if (d->getClient() != nullptr) { err = EBUSY; break; }
+		const uint8_t pmCap = findPciPmCap(d);
+		if (!pmCap) { err = ENOTSUP; break; }
+		const uint16_t cmdBefore = d->configRead16(0x04);
+		const uint16_t pmBefore = d->configRead16(pmCap + 4);
+		if (enableD3) {
+			if (!hasSavedCmd) { savedCmd = cmdBefore; hasSavedCmd = true; }
+			if (cmdBefore & 0x0006U) d->configWrite16(0x04, (uint16_t)(cmdBefore & ~0x0006U));
+			if ((pmBefore & 0x0003U) != 0x0003U) d->configWrite16(pmCap + 4, (uint16_t)((pmBefore & ~0x0003U) | 0x0003U));
+			IOSleep(10);
+		} else {
+			if ((pmBefore & 0x0003U) != 0U) d->configWrite16(pmCap + 4, (uint16_t)(pmBefore & ~0x0003U));
+			IOSleep(10);
+			if (hasSavedCmd) d->configWrite16(0x04, savedCmd);
+		}
+		const uint16_t cmdAfter = d->configRead16(0x04);
+		const uint16_t pmAfter = d->configRead16(pmCap + 4);
+		SYSLOG("hpm", "pci d3 %s (00:%02x.%u 8086:%04x): enable=%d cmd 0x%04x->0x%04x pmcsr 0x%04x->0x%04x (D%u)",
+			label, targetDev, targetFn, did, (int)enableD3, cmdBefore, cmdAfter, pmBefore, pmAfter, (unsigned)(pmAfter & 3U));
+		err = 0;
+		break;
+	}
+	it->release();
+	return err;
+}
+
+static void applyIdlePciD3() {
+	if (cpuModel != 0xBD) return;
+	if (d3Npu) (void)setPciDeviceD3(0x0B, 0, 0x643EU, true, savedNpuCmd, hasSavedNpuCmd, "NPU0");
+	if (d3Ish) (void)setPciDeviceD3(0x13, 0, 0xA862U, true, savedIshCmd, hasSavedIshCmd, "OSE0");
+}
+
+static void applyAutoProfileNow(bool forceEet) {
+	if (!applied) return;
+	bool hwpChanged = false;
+	bool eetChanged = forceEet;
+	if (autoProfile && powerAc >= 0) {
+		const int wantEpp = powerAc ? acEpp : battEpp;
+		const int wantEet = powerAc ? acEetOff : battEetOff;
+		if (eppOverride != wantEpp) { eppOverride = wantEpp; hwpChanged = true; }
+		if (eetOff != wantEet) { eetOff = wantEet; eetChanged = true; }
+	}
+	if (eetChanged) rendezvous(eetOne, eetOff ? (void *)1 : nullptr);
+	if (enabled && (hwpChanged || forceEet)) rendezvous(convertHwpOne, nullptr);
+	if (forceEet) applyIdlePciD3();
+	if (hwpChanged || eetChanged) {
+		SYSLOG("hpm", "profile sync: ac=%d auto=%d epp=%d eet_off=%d wake=%d",
+			powerAc, autoProfile, eppOverride, eetOff, (int)forceEet);
+	}
+}
+
+static void profileSyncWork(thread_call_param_t, thread_call_param_t) {
+	const bool wake = OSCompareAndSwap(1, 0, &wakeRestorePending);
+	applyAutoProfileNow(wake);
+}
+
+static void scheduleProfileSync(bool wake) {
+	if (wake) OSCompareAndSwap(0, 1, &wakeRestorePending);
+	if (profileSyncCall) thread_call_enter(profileSyncCall);
+}
+
+static IOReturn powerSourceInterest(void *, void *, UInt32, IOService *provider, void *, vm_size_t) {
+	int ac = -1;
+	if (readExternalConnected(provider, ac) && ac != powerAc) {
+		powerAc = ac;
+		scheduleProfileSync(false);
+	}
+	return kIOReturnSuccess;
+}
+
+static bool powerSourceMatched(void *, void *, IOService *newService, IONotifier *) {
+	if (!newService) return true;
+	int ac = -1;
+	if (readExternalConnected(newService, ac) && ac != powerAc) {
+		powerAc = ac;
+		scheduleProfileSync(false);
+	}
+	if (OSCompareAndSwap(0, 1, &psRegistered)) {
+		psInterestNotifier = newService->registerInterest(gIOGeneralInterest, powerSourceInterest, nullptr, nullptr);
+	}
+	return true;
+}
+
+static IOReturn rootDomainInterest(void *, void *, UInt32 messageType, IOService *, void *, vm_size_t) {
+	if (messageType == kIOMessageSystemHasPoweredOn) {
+		scheduleProfileSync(true);
+	}
+	return kIOReturnSuccess;
+}
+
+static void setupPowerMonitoring() {
+	if (!profileSyncCall) profileSyncCall = thread_call_allocate(profileSyncWork, nullptr);
+	if (!psMatchNotifier) {
+		if (auto *matching = IOService::serviceMatching("IOPMPowerSource")) {
+			psMatchNotifier = IOService::addMatchingNotification(gIOMatchedNotification, matching, powerSourceMatched, nullptr, nullptr, 0);
+			matching->release();
+		}
+	}
+	if (!rdInterestNotifier) {
+		if (auto *rd = IOService::getPMRootDomain()) {
+			rdInterestNotifier = rd->registerInterest(gIOGeneralInterest, rootDomainInterest, nullptr, nullptr);
+		}
+	}
+}
+
 static void ensurePciMapped();
 
 static void apply(thread_call_param_t, thread_call_param_t) {
 	ensurePciMapped();
+	setupPowerMonitoring();
+	if (autoProfile && powerAc >= 0) {
+		eppOverride = powerAc ? acEpp : battEpp;
+		eetOff = powerAc ? acEetOff : battEetOff;
+	}
 	rendezvous(eetOne, eetOff ? (void *)1 : nullptr);
 	enabled = orgSetRatio != 0;   // convert immediately on every CPU and on every subsequent XCPM write
-	if (enabled) rendezvous(convertHwpOne, nullptr);
+	if (enabled) rendezvous(convertHwpOne, (void *)1);
+	applyIdlePciD3();
 	applied = 1;
 	snprintf(why, sizeof(why), "on (model 0x%02X)", cpuModel);
-	SYSLOG("hpm", "on: route %d, hwp %d, autonomous %d, epp %d, eet_off %d", route, hwpOn, autonomous, eppOverride, (int)((rdmsrOrZero(0x1FC) >> 19) & 1));
+	SYSLOG("hpm", "on: route %d, hwp %d, autonomous %d, epp %d, eet_off %d, lpm %d, auto %d (ac=%d), d3_npu=%d d3_ish=%d",
+		route, hwpOn, autonomous, eppOverride, (int)((rdmsrOrZero(0x1FC) >> 19) & 1), respectLpm, autoProfile, powerAc, d3Npu, d3Ish);
 }
 
 // ─── state for hpmstat ───────────────────────────────────────────────────────────────────────────────────────────
@@ -498,13 +682,92 @@ static int hwpKnobHandler SYSCTL_HANDLER_ARGS {
 	return 0;
 }
 
+static int profileKnobHandler SYSCTL_HANDLER_ARGS {
+	int *dst = static_cast<int *>(arg1);
+	int v = *dst;
+	int err = SYSCTL_OUT(req, &v, sizeof(v));
+	if (err || !req->newptr) return err;
+	if ((err = SYSCTL_IN(req, &v, sizeof(v)))) return err;
+	if (dst == &acEpp || dst == &battEpp) {
+		if (v < -1) v = -1;
+		else if (v > 255) v = 255;
+		*dst = v;
+	} else {
+		*dst = v != 0;
+	}
+	applyAutoProfileNow(false);
+	return 0;
+}
+
+static int pciPmDiagHandler SYSCTL_HANDLER_ARGS {
+	OSIterator *it = IOService::getMatchingServices(IOService::serviceMatching("IOPCIDevice"));
+	if (!it) return ENODEV;
+	char buf[1920];
+	size_t n = 0;
+	auto add = [&](int k) { if (k > 0) n = n + (size_t)k < sizeof(buf) ? n + (size_t)k : sizeof(buf) - 1; };
+	while (auto *o = it->getNextObject()) {
+		auto *d = OSDynamicCast(IOPCIDevice, o);
+		if (!d || d->getBusNumber() != 0) continue;
+		const uint8_t dev = d->getDeviceNumber(), fn = d->getFunctionNumber();
+		if (dev != 0x04 && dev != 0x0A && dev != 0x0B && dev != 0x13 && dev != 0x15 && dev != 0x16 && dev != 0x19) continue;
+		const uint16_t vid = d->configRead16(0x00), did = d->configRead16(0x02), cmd = d->configRead16(0x04);
+		const uint8_t pmCap = findPciPmCap(d);
+		const int hasDrv = d->getClient() != nullptr ? 1 : 0;
+		if (pmCap) {
+			const uint16_t pmc = d->configRead16(pmCap + 2), pmcsr = d->configRead16(pmCap + 4);
+			add(snprintf(buf + n, sizeof(buf) - n,
+				"00:%02x.%u %04x:%04x drv=%d cmd=0x%04x pm@0x%02x PMC=0x%04x PMCSR=0x%04x (D%u NoSoftRst=%u)\n",
+				dev, fn, vid, did, hasDrv, cmd, pmCap, pmc, pmcsr, (unsigned)(pmcsr & 3U), (unsigned)((pmcsr >> 3) & 1U)));
+		} else {
+			add(snprintf(buf + n, sizeof(buf) - n,
+				"00:%02x.%u %04x:%04x drv=%d cmd=0x%04x pm=none\n", dev, fn, vid, did, hasDrv, cmd));
+		}
+	}
+	it->release();
+	return SYSCTL_OUT(req, buf, n + 1);
+}
+
+static int d3NpuHandler SYSCTL_HANDLER_ARGS {
+	int v = d3Npu;
+	int err = SYSCTL_OUT(req, &v, sizeof(v));
+	if (err || !req->newptr) return err;
+	if ((err = SYSCTL_IN(req, &v, sizeof(v)))) return err;
+	if (cpuModel != 0xBD) return ENOTSUP;
+	const bool en = v != 0;
+	if ((err = setPciDeviceD3(0x0B, 0, 0x643EU, en, savedNpuCmd, hasSavedNpuCmd, "NPU0"))) return err;
+	d3Npu = en ? 1 : 0;
+	return 0;
+}
+
+static int d3IshHandler SYSCTL_HANDLER_ARGS {
+	int v = d3Ish;
+	int err = SYSCTL_OUT(req, &v, sizeof(v));
+	if (err || !req->newptr) return err;
+	if ((err = SYSCTL_IN(req, &v, sizeof(v)))) return err;
+	if (cpuModel != 0xBD) return ENOTSUP;
+	const bool en = v != 0;
+	if ((err = setPciDeviceD3(0x13, 0, 0xA862U, en, savedIshCmd, hasSavedIshCmd, "OSE0"))) return err;
+	d3Ish = en ? 1 : 0;
+	return 0;
+}
+
 SYSCTL_NODE(_debug, OID_AUTO, hybridpm, CTLFLAG_RW, 0, "HybridPM");
 SYSCTL_PROC(_debug_hybridpm, OID_AUTO, state, CTLTYPE_OPAQUE | CTLFLAG_RD | CTLFLAG_ANYBODY, nullptr, 0, stateHandler, "S", "MSR sample");
 SYSCTL_PROC(_debug_hybridpm, OID_AUTO, limits, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_ANYBODY, nullptr, 0, limitsHandler, "A", "read-only RAPL/PL4/MMIO power limit diagnostics");
+SYSCTL_PROC(_debug_hybridpm, OID_AUTO, pci_pm, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_ANYBODY, nullptr, 0, pciPmDiagHandler, "A", "read-only PCI PM capability and D-state diagnostics for Bus 0 SoC devices");
+SYSCTL_PROC(_debug_hybridpm, OID_AUTO, d3_npu, CTLTYPE_INT | CTLFLAG_RW, nullptr, 0, d3NpuHandler, "I", "LNL: 1 = put idle NPU0 (00:0b.0 8086:643e) into PCI D3hot, 0 = D0");
+SYSCTL_PROC(_debug_hybridpm, OID_AUTO, d3_ish, CTLTYPE_INT | CTLFLAG_RW, nullptr, 0, d3IshHandler, "I", "LNL: 1 = put idle OSE0/ISH (00:13.0 8086:a862) into PCI D3hot, 0 = D0");
 SYSCTL_PROC(_debug_hybridpm, OID_AUTO, hwp, CTLTYPE_INT | CTLFLAG_RW, &hwpOn, 0, hwpKnobHandler, "I", "convert XCPM ratios to HWP units (P-cores; on Arrow Lake E-cores too)");
 SYSCTL_PROC(_debug_hybridpm, OID_AUTO, autonomous, CTLTYPE_INT | CTLFLAG_RW, &autonomous, 0, hwpKnobHandler, "I", "1 = desired 0, the hardware picks the clock");
 SYSCTL_PROC(_debug_hybridpm, OID_AUTO, epp, CTLTYPE_INT | CTLFLAG_RW, &eppOverride, 0, hwpKnobHandler, "I", "EPP override, -1 keeps XCPM's");
 SYSCTL_PROC(_debug_hybridpm, OID_AUTO, eet_off, CTLTYPE_INT | CTLFLAG_RW, nullptr, 0, eetHandler, "I", "1 = energy-efficient turbo off");
+SYSCTL_PROC(_debug_hybridpm, OID_AUTO, respect_lpm, CTLTYPE_INT | CTLFLAG_RW, &respectLpm, 0, hwpKnobHandler, "I", "1 = scale XCPM max ratio (respects macOS Low Power Mode on P-cores)");
+SYSCTL_PROC(_debug_hybridpm, OID_AUTO, auto_profile, CTLTYPE_INT | CTLFLAG_RW, &autoProfile, 0, profileKnobHandler, "I", "1 = switch EPP/EET automatically on AC vs Battery");
+SYSCTL_PROC(_debug_hybridpm, OID_AUTO, ac_epp, CTLTYPE_INT | CTLFLAG_RW, &acEpp, 0, profileKnobHandler, "I", "auto_profile EPP on AC power");
+SYSCTL_PROC(_debug_hybridpm, OID_AUTO, batt_epp, CTLTYPE_INT | CTLFLAG_RW, &battEpp, 0, profileKnobHandler, "I", "auto_profile EPP on Battery power");
+SYSCTL_PROC(_debug_hybridpm, OID_AUTO, ac_eet_off, CTLTYPE_INT | CTLFLAG_RW, &acEetOff, 0, profileKnobHandler, "I", "auto_profile eet_off on AC power");
+SYSCTL_PROC(_debug_hybridpm, OID_AUTO, batt_eet_off, CTLTYPE_INT | CTLFLAG_RW, &battEetOff, 0, profileKnobHandler, "I", "auto_profile eet_off on Battery power");
+SYSCTL_INT(_debug_hybridpm, OID_AUTO, power_ac, CTLFLAG_RD, &powerAc, 0, "-1 unknown, 0 battery, 1 AC");
 SYSCTL_PROC(_debug_hybridpm, OID_AUTO, pl1_mw, CTLTYPE_INT | CTLFLAG_RW, nullptr, 0, pl1Handler, "I", "optional PL1 mW override (0=untouched, 8000-28000)");
 SYSCTL_PROC(_debug_hybridpm, OID_AUTO, pl2_mw, CTLTYPE_INT | CTLFLAG_RW, nullptr, 0, pl2Handler, "I", "optional PL2 mW override (0=untouched, 15000-37000)");
 SYSCTL_INT(_debug_hybridpm, OID_AUTO, route, CTLFLAG_RD, &route, 0, "0 not tried, 1 routed, 2 no symbol, 3 no match, 4 route failed");
@@ -544,8 +807,18 @@ static void processKernel(KernelPatcher &patcher) {
 	sysctl_register_oid(&sysctl__debug_hybridpm_autonomous);
 	sysctl_register_oid(&sysctl__debug_hybridpm_epp);
 	sysctl_register_oid(&sysctl__debug_hybridpm_eet_off);
+	sysctl_register_oid(&sysctl__debug_hybridpm_respect_lpm);
+	sysctl_register_oid(&sysctl__debug_hybridpm_auto_profile);
+	sysctl_register_oid(&sysctl__debug_hybridpm_ac_epp);
+	sysctl_register_oid(&sysctl__debug_hybridpm_batt_epp);
+	sysctl_register_oid(&sysctl__debug_hybridpm_ac_eet_off);
+	sysctl_register_oid(&sysctl__debug_hybridpm_batt_eet_off);
+	sysctl_register_oid(&sysctl__debug_hybridpm_power_ac);
 	sysctl_register_oid(&sysctl__debug_hybridpm_pl1_mw);
 	sysctl_register_oid(&sysctl__debug_hybridpm_pl2_mw);
+	sysctl_register_oid(&sysctl__debug_hybridpm_pci_pm);
+	sysctl_register_oid(&sysctl__debug_hybridpm_d3_npu);
+	sysctl_register_oid(&sysctl__debug_hybridpm_d3_ish);
 	uint64_t deadline;
 	if (thread_call_t t = thread_call_allocate(apply, nullptr)) {
 		clock_interval_to_deadline(20, kSecondScale, &deadline);
@@ -568,11 +841,17 @@ PluginConfiguration ADDPR(config) {
 	KernelVersion::Tahoe,
 	[]() {
 		int v;
-		bool eppSet = false;
+		bool eppSet = false, eetSet = false, autoProfSet = false;
 		if (PE_parse_boot_argn("hpmhwp", &v, sizeof(v))) hwpOn = v != 0;
 		if (PE_parse_boot_argn("hpmauto", &v, sizeof(v))) autonomous = v != 0;
 		if (PE_parse_boot_argn("hpmepp", &v, sizeof(v)) && v >= -1 && v <= 255) { eppOverride = v; eppSet = true; }
-		if (PE_parse_boot_argn("hpmeet", &v, sizeof(v))) eetOff = v != 0;
+		if (PE_parse_boot_argn("hpmeet", &v, sizeof(v))) { eetOff = v != 0; eetSet = true; }
+		if (PE_parse_boot_argn("hpmrespectlpm", &v, sizeof(v))) respectLpm = v != 0;
+		if (PE_parse_boot_argn("hpmautoprof", &v, sizeof(v))) { autoProfile = v != 0; autoProfSet = true; }
+		if (PE_parse_boot_argn("hpmacepp", &v, sizeof(v)) && v >= -1 && v <= 255) acEpp = v;
+		if (PE_parse_boot_argn("hpmbattepp", &v, sizeof(v)) && v >= -1 && v <= 255) battEpp = v;
+		if (PE_parse_boot_argn("hpmd3npu", &v, sizeof(v))) d3Npu = v != 0;
+		if (PE_parse_boot_argn("hpmd3ish", &v, sizeof(v))) d3Ish = v != 0;
 		sysctl_register_oid(&sysctl__debug_hybridpm);
 		sysctl_register_oid(&sysctl__debug_hybridpm_route);
 		sysctl_register_oid(&sysctl__debug_hybridpm_enabled);
@@ -581,9 +860,12 @@ PluginConfiguration ADDPR(config) {
 			SYSLOG("hpm", "off: %s", why);
 			return;
 		}
-		// Power-constrained mobile Lunar Lake (e.g. 12 W fanless): EPP 0 keeps lightly-loaded cores at high V/f
-		// and starves active P-cores of package power; EPP 64 gives +470 MHz burst at lower package power.
-		if (cpuModel == 0xBD && !eppSet) eppOverride = 64;
+		// Power-constrained mobile Lunar Lake (e.g. 12 W fanless): default AC to EPP 64 / EET off and
+		// Battery to EPP 96 / EET on unless the user explicitly pinned hpmepp= or hpmeet= in boot-args.
+		if (cpuModel == 0xBD) {
+			if (!eppSet) eppOverride = acEpp;
+			if (!autoProfSet && !eppSet && !eetSet) autoProfile = 1;
+		}
 		sysctl_register_oid(&sysctl__debug_hybridpm_state);
 		sysctl_register_oid(&sysctl__debug_hybridpm_limits);
 		lilu.onPatcherLoadForce([](void *, KernelPatcher &patcher) { processKernel(patcher); });
