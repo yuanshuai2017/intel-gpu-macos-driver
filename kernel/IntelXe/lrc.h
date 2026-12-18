@@ -80,6 +80,52 @@ static const uint8_t xe2_bcs_offsets[] = {
 	0
 };
 
+// Meteor Lake (Xe_LPG 12.70/12.71) LRC layouts from Linux drivers/gpu/drm/xe/xe_lrc.c:
+// reg_offsets(): RENDER -> mtl_rcs_offsets, COPY -> gen12_xcs_offsets, COMPUTE/VCS/VECS -> dg2_xcs_offsets.
+static const uint8_t mtl_rcs_offsets[] = {
+	LRC_NOP(1),
+	LRC_LRI(15, LRC_POSTED),
+	LRC_REG16(0x244), LRC_REG(0x034), LRC_REG(0x030), LRC_REG(0x038), LRC_REG(0x03c), LRC_REG(0x168), LRC_REG(0x140),
+	LRC_REG(0x110), LRC_REG(0x1c0), LRC_REG(0x1c4), LRC_REG(0x1c8), LRC_REG(0x180), LRC_REG16(0x2b4), LRC_REG(0x120),
+	LRC_REG(0x124),
+	LRC_NOP(1),
+	LRC_LRI(9, LRC_POSTED),
+	LRC_REG16(0x3a8), LRC_REG16(0x28c), LRC_REG16(0x288), LRC_REG16(0x284), LRC_REG16(0x280), LRC_REG16(0x27c),
+	LRC_REG16(0x278), LRC_REG16(0x274), LRC_REG16(0x270),
+	LRC_NOP(2),
+	LRC_LRI(2, LRC_POSTED),
+	LRC_REG16(0x5a8), LRC_REG16(0x5ac),
+	LRC_NOP(6),
+	LRC_LRI(1, 0),
+	LRC_REG(0x0c8),
+	0
+};
+
+static const uint8_t mtl_bcs_offsets[] = {   // gen12_xcs_offsets (xe_lrc.c COPY class on graphics < 20)
+	LRC_NOP(1),
+	LRC_LRI(13, LRC_POSTED),
+	LRC_REG16(0x244), LRC_REG(0x034), LRC_REG(0x030), LRC_REG(0x038), LRC_REG(0x03c), LRC_REG(0x168), LRC_REG(0x140),
+	LRC_REG(0x110), LRC_REG(0x1c0), LRC_REG(0x1c4), LRC_REG(0x1c8), LRC_REG(0x180), LRC_REG16(0x2b4),
+	LRC_NOP(5),
+	LRC_LRI(9, LRC_POSTED),
+	LRC_REG16(0x3a8), LRC_REG16(0x28c), LRC_REG16(0x288), LRC_REG16(0x284), LRC_REG16(0x280), LRC_REG16(0x27c),
+	LRC_REG16(0x278), LRC_REG16(0x274), LRC_REG16(0x270),
+	0
+};
+
+static const uint8_t mtl_xcs_offsets[] = {   // dg2_xcs_offsets (xe_lrc.c COMPUTE/VCS/VECS on graphics 12.55..12.74)
+	LRC_NOP(1),
+	LRC_LRI(15, LRC_POSTED),
+	LRC_REG16(0x244), LRC_REG(0x034), LRC_REG(0x030), LRC_REG(0x038), LRC_REG(0x03c), LRC_REG(0x168), LRC_REG(0x140),
+	LRC_REG(0x110), LRC_REG(0x1c0), LRC_REG(0x1c4), LRC_REG(0x1c8), LRC_REG(0x180), LRC_REG16(0x2b4), LRC_REG(0x120),
+	LRC_REG(0x124),
+	LRC_NOP(1),
+	LRC_LRI(9, LRC_POSTED),
+	LRC_REG16(0x3a8), LRC_REG16(0x28c), LRC_REG16(0x288), LRC_REG16(0x284), LRC_REG16(0x280), LRC_REG16(0x27c),
+	LRC_REG16(0x278), LRC_REG16(0x274), LRC_REG16(0x270),
+	0
+};
+
 // MI commands (instructions/xe_mi_commands.h, xe_instr_defs.h)
 #define MI_INSTR(op) ((uint32_t)(op) << 23)
 #define MI_NOOP MI_INSTR(0x0)

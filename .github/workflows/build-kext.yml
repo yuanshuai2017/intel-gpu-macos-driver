@@ -1,0 +1,396 @@
+name: Build & Package IntelXe (LNL + MTL)
+
+on:
+  workflow_dispatch:
+    inputs:
+      runner:
+        description: 'GitHub Actions macOS runner label'
+        required: false
+        default: 'macos-26'
+        type: choice
+        options:
+          - macos-26
+          - macos-15
+          - macos-14
+      debug:
+        description: 'Build IntelXe/IntelXeFB/HybridPM with --debug (-O0)'
+        required: false
+        default: false
+        type: boolean
+      intelxefb_only:
+        description: 'Fast build (~1-2 min): only run host tests and build IntelXeFB.kext'
+        required: false
+        default: false
+        type: boolean
+  push:
+    branches:
+      - lnl-130v
+      - mtl-7d55
+      - mtl-7d55-dc9
+    tags:
+      - 'v*-lnl*'
+      - 'v*-mtl*'
+
+permissions:
+  contents: write
+
+jobs:
+  build-intelxefb-fast:
+    if: github.ref_name == 'mtl-7d55-dc9' || inputs.intelxefb_only == true
+    runs-on: ${{ inputs.runner || 'macos-15' }}
+    steps:
+      - name: Checkout driver repository
+        uses: actions/checkout@v4
+
+      - name: Checkout MacKernelSDK
+        uses: actions/checkout@v4
+        with:
+          repository: acidanthera/MacKernelSDK
+          path: external/MacKernelSDK
+
+      - name: Fetch pinned LNL & MTL DMC firmware (linux-firmware 20261019)
+        run: |
+          set -euo pipefail
+          fetch_dmc() {
+            local name="$1" want="$2" ref="20261019" dst="firmware/$1"
+            if [ -f "$dst" ] && [ "$(shasum -a 256 "$dst" | awk '{print $1}')" = "$want" ]; then
+              echo "ok      $name"
+              return 0
+            fi
+            for url in \
+              "https://gitlab.com/kernel-firmware/linux-firmware/-/raw/$ref/i915/$name" \
+              "https://git.kernel.org/pub/scm/linux/kernel/git/firmware/linux-firmware.git/plain/i915/$name?h=$ref"; do
+              if curl -fsSL -o "$dst.part" "$url"; then
+                got="$(shasum -a 256 "$dst.part" | awk '{print $1}')"
+                if [ "$got" = "$want" ]; then
+                  mv "$dst.part" "$dst"
+                  echo "fetched $name ($url)"
+                  return 0
+                fi
+                echo "sha256 mismatch for $name from $url: $got" >&2
+              fi
+              rm -f "$dst.part"
+            done
+            echo "could not fetch $name with sha256 $want" >&2
+            return 1
+          }
+          fetch_dmc xe2lpd_dmc.bin eb6f1283f714b9a8af3492802d1478e774e7795e09d75b56865ddaca3ae07abc
+          fetch_dmc mtl_dmc.bin    1b3b826195d50fae6611d29e0eb348e641a3ada3e0436ee0b987124f47a0e0db
+
+      - name: Run IntelXeFB host unit tests (backlight + LNL/MTL DMC)
+        run: |
+          set -euo pipefail
+          python3 tools/parity/devices.py
+          c++ -std=c++17 -Wall -Wextra -Werror kernel/IntelXeFB/tests/backlight_test.cpp -o /tmp/backlight_test && /tmp/backlight_test
+          c++ -std=c++17 -Wall -Wextra -Werror kernel/IntelXeFB/tests/dmc_test.cpp -o /tmp/dmc_test && /tmp/dmc_test firmware/xe2lpd_dmc.bin firmware/mtl_dmc.bin
+
+      - name: Build IntelXeFB.kext (MTL Display 14.00 DMC + DC6 + sleep PSR1 + PWM backlight)
+        run: |
+          set -euo pipefail
+          EXTRA_FLAGS=""
+          if [ "${{ inputs.debug }}" = "true" ]; then
+            EXTRA_FLAGS="--debug"
+          fi
+          mkdir -p build/out build/release
+          python3 kernel/IntelXe/build.py --only IntelXeFB --output build/out $EXTRA_FLAGS
+          file build/out/IntelXeFB.kext/Contents/MacOS/IntelXeFB
+          REL_VER="v$(cat VERSION)-mtl-dc6-${GITHUB_SHA::7}"
+          echo "REL_VER=$REL_VER" >> "$GITHUB_ENV"
+          STAGE="build/stage/IntelXeFB-${REL_VER}"
+          rm -rf "$STAGE"
+          mkdir -p "$STAGE"
+          ditto build/out/IntelXeFB.kext "$STAGE/IntelXeFB.kext"
+          ROOT="$PWD"
+          (cd build/stage && ditto -c -k --norsrc --noextattr --noacl --keepParent "IntelXeFB-${REL_VER}" "$ROOT/build/release/IntelXeFB-${REL_VER}.zip")
+          (cd build/release && shasum -a 256 *.zip > SHA256SUMS.txt)
+          ls -lh build/release/
+          cat build/release/SHA256SUMS.txt
+
+      - name: Upload IntelXeFB artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: IntelXeFB-${{ env.REL_VER }}
+          path: |
+            build/release/*.zip
+            build/release/SHA256SUMS.txt
+          retention-days: 30
+
+  build-lnl-release:
+    if: github.ref_name != 'mtl-7d55-dc9' && inputs.intelxefb_only != true
+    runs-on: ${{ inputs.runner || 'macos-26' }}
+    steps:
+      - name: Checkout driver repository
+        uses: actions/checkout@v4
+
+      - name: Checkout MacKernelSDK
+        uses: actions/checkout@v4
+        with:
+          repository: acidanthera/MacKernelSDK
+          path: external/MacKernelSDK
+
+      - name: Checkout Lilu (for HybridPM.kext)
+        uses: actions/checkout@v4
+        with:
+          repository: acidanthera/Lilu
+          path: external/Lilu
+
+      - name: Checkout Vulkan-Headers (for NVMTLDriver)
+        uses: actions/checkout@v4
+        with:
+          repository: KhronosGroup/Vulkan-Headers
+          path: external/Vulkan-Headers
+
+      - name: Fetch pinned GuC/HuC/GSC firmware (linux-firmware 20261019)
+        run: |
+          set -euo pipefail
+          # Pin LINUX_FIRMWARE_REF to 20261019 (same tag as probe-guc.sha256): linux-firmware main
+          # moved past GuC 70.72.1, which otherwise fails bmg_guc_70.bin sha256 verification.
+          LINUX_FIRMWARE_REF=20261019 sh firmware/fetch.sh --probe lnl mtl
+
+          fetch_lnl_media() {
+            local name="$1" want="$2" ref="20261019" dst="firmware/$1"
+            if [ -f "$dst" ] && [ "$(shasum -a 256 "$dst" | awk '{print $1}')" = "$want" ]; then
+              echo "ok      $name"
+              return 0
+            fi
+            for url in \
+              "https://gitlab.com/kernel-firmware/linux-firmware/-/raw/$ref/xe/$name" \
+              "https://git.kernel.org/pub/scm/linux/kernel/git/firmware/linux-firmware.git/plain/xe/$name?h=$ref"; do
+              if curl -fsSL -o "$dst.part" "$url"; then
+                got="$(shasum -a 256 "$dst.part" | awk '{print $1}')"
+                if [ "$got" = "$want" ]; then
+                  mv "$dst.part" "$dst"
+                  echo "fetched $name ($url)"
+                  return 0
+                fi
+                echo "sha256 mismatch for $name from $url: $got" >&2
+              fi
+              rm -f "$dst.part"
+            done
+            echo "could not fetch $name with sha256 $want" >&2
+            return 1
+          }
+          fetch_lnl_media lnl_huc.bin   320e765cbe42b0f5f95333794a6a00a4e67246d6ad8393b59b64efdc3506cfe9
+          fetch_lnl_media lnl_gsc_1.bin b9a28846de2df43e8464cb783f965efe3a20df54da26392576583a4e0f4bbef1
+
+          fetch_dmc() {
+            local name="$1" want="$2" ref="20261019" dst="firmware/$1"
+            if [ -f "$dst" ] && [ "$(shasum -a 256 "$dst" | awk '{print $1}')" = "$want" ]; then
+              echo "ok      $name"
+              return 0
+            fi
+            for url in \
+              "https://gitlab.com/kernel-firmware/linux-firmware/-/raw/$ref/i915/$name" \
+              "https://git.kernel.org/pub/scm/linux/kernel/git/firmware/linux-firmware.git/plain/i915/$name?h=$ref"; do
+              if curl -fsSL -o "$dst.part" "$url"; then
+                got="$(shasum -a 256 "$dst.part" | awk '{print $1}')"
+                if [ "$got" = "$want" ]; then
+                  mv "$dst.part" "$dst"
+                  echo "fetched $name ($url)"
+                  return 0
+                fi
+                echo "sha256 mismatch for $name from $url: $got" >&2
+              fi
+              rm -f "$dst.part"
+            done
+            echo "could not fetch $name with sha256 $want" >&2
+            return 1
+          }
+          fetch_dmc xe2lpd_dmc.bin eb6f1283f714b9a8af3492802d1478e774e7795e09d75b56865ddaca3ae07abc
+          fetch_dmc mtl_dmc.bin    1b3b826195d50fae6611d29e0eb348e641a3ada3e0436ee0b987124f47a0e0db
+
+      - name: Run parity check and all 9 host unit tests
+        run: |
+          set -euo pipefail
+          python3 tools/parity/devices.py
+          (
+            cd kernel/IntelXe
+            c++ -std=c++17 -Wall -Wextra -Werror -o /tmp/flatccs_test tests/flatccs_test.cpp && /tmp/flatccs_test
+            c++ -std=c++17 -Wall -Wextra -I. -Iuapi -o /tmp/sensors_test tests/sensors_test.cpp && /tmp/sensors_test
+            c++ -std=c++17 -Wall -Wextra -I. -Iuapi -o /tmp/platform_test tests/platform_test.cpp xe_platform.cpp && /tmp/platform_test
+            c++ -std=c++17 -Wall -Wextra -I. -Iuapi -o /tmp/uapi_test tests/uapi_test.cpp xe_uapi_args.cpp && /tmp/uapi_test
+            c++ -std=c++17 -Wall -Wextra -I. -o /tmp/probe_css_test tests/probe_css_test.cpp && /tmp/probe_css_test ../../firmware ../../firmware/probe-guc.sha256
+          )
+          c++ -std=c++17 -Wall -Wextra -Werror kernel/IntelXeFB/tests/backlight_test.cpp -o /tmp/backlight_test && /tmp/backlight_test
+          c++ -std=c++17 -Wall -Wextra -Werror kernel/IntelXeFB/tests/dmc_test.cpp -o /tmp/dmc_test && /tmp/dmc_test firmware/xe2lpd_dmc.bin firmware/mtl_dmc.bin
+          cc -std=c11 -Wall -Wextra -Werror nullmoth/plugin/tests/svpark_test.c -o /tmp/svpark_test && /tmp/svpark_test
+          cc -std=c11 -Wall -Wextra -Werror nullmoth/plugin/tests/isync_test.c -o /tmp/isync_test && /tmp/isync_test
+          cc -std=c11 -O2 -Wall -Wextra -Werror nullmoth/plugin/tests/fetchorder_test.c -o /tmp/fetchorder_test -lm && /tmp/fetchorder_test
+
+      - name: Build IntelXe, IntelXeFB, HybridPM, NMXAccel, NMXAGDC, and NVMTLDriver
+        run: |
+          set -euo pipefail
+          EXTRA_FLAGS=""
+          if [ "${{ inputs.debug }}" = "true" ]; then
+            EXTRA_FLAGS="--debug"
+          fi
+          mkdir -p build/out
+
+          echo "=== Building IntelXe.kext & IntelXeFB.kext ==="
+          python3 kernel/IntelXe/build.py --output build/out $EXTRA_FLAGS
+
+          echo "=== Building HybridPM.kext & hpmstat ==="
+          python3 kernel/HybridPM/build.py --output build/out --sdk external/MacKernelSDK --lilu external/Lilu $EXTRA_FLAGS
+
+          echo "=== Building NMXAccel.kext & NMXAGDC.kext (macOS 26 Tahoe) ==="
+          MACKERNELSDK="$PWD/external/MacKernelSDK" OUT="$PWD/build/nmx" TARGET_MACOS=26 \
+            bash nullmoth/build/build-intelxe.sh kexts
+
+          echo "=== Building NVMTLDriver (RELEASE -O2) ==="
+          SDK="$(xcrun --show-sdk-path)"
+          xcrun --sdk "$SDK" clang -isysroot "$SDK" -arch x86_64 -mmacosx-version-min=15.0 -bundle -fobjc-arc -O2 \
+            -DNVMTL_RELEASE=1 -Wno-protocol -Wno-incomplete-implementation -Werror=unguarded-availability-new \
+            -Iexternal/Vulkan-Headers/include -o build/out/NVMTLDriver nullmoth/plugin/NVMTLDevice.m \
+            -framework Foundation -framework Metal -framework IOSurface -framework IOKit -framework CoreFoundation
+          codesign -f -s - build/out/NVMTLDriver
+
+          echo "=== Building libmtl_preload.dylib (optional CLI VideoToolbox preload) ==="
+          cat <<'EOF' > /tmp/mtl_preload.m
+          #import <Metal/Metal.h>
+          __attribute__((constructor))
+          static void preload_metal(void) { @autoreleasepool { (void)MTLCreateSystemDefaultDevice(); } }
+          EOF
+          xcrun --sdk "$SDK" clang -isysroot "$SDK" -arch x86_64 -mmacosx-version-min=15.0 -shared -fobjc-arc -O2 \
+            /tmp/mtl_preload.m -o build/out/libmtl_preload.dylib -framework Foundation -framework Metal
+          codesign -f -s - build/out/libmtl_preload.dylib
+
+          echo "=== Building sigcheck (for one-command Safari SSV installer) ==="
+          xcrun --sdk "$SDK" clang -isysroot "$SDK" -arch x86_64 -mmacosx-version-min=15.0 -O2 -Wall -Wextra \
+            user/tools/sigcheck.c -o build/out/sigcheck
+          codesign -f -s - build/out/sigcheck
+
+          echo "=== Building & testing libnvmtl_translate.dylib (x86_64-apple-darwin) ==="
+          export PATH="$HOME/.cargo/bin:$PATH"
+          rustup target add x86_64-apple-darwin
+          (
+            cd nullmoth/translator
+            cargo test --manifest-path translator/Cargo.toml --lib native_single_element_byval_sampler_array_with_sample_compare_depth_2d
+            cargo test --manifest-path translator/Cargo.toml --lib splat_constant_call_argument_keeps_splat_keyword
+            RUSTFLAGS="--remap-path-prefix=$HOME=/build --remap-path-prefix=$PWD=/src" \
+            MACOSX_DEPLOYMENT_TARGET=15.0 \
+            cargo build --release --target x86_64-apple-darwin --manifest-path wrapper/Cargo.toml --target-dir "$PWD/../../build/xlate-target"
+          )
+          cp build/xlate-target/x86_64-apple-darwin/release/libnvmtl_translate.dylib build/out/libnvmtl_translate.dylib
+          strip -S build/out/libnvmtl_translate.dylib
+          install_name_tool -id @rpath/libnvmtl_translate.dylib build/out/libnvmtl_translate.dylib 2>/dev/null || true
+          codesign -f -s - build/out/libnvmtl_translate.dylib
+
+      - name: Assemble 2-zip Release bundle (EFI-Kexts + macOS-Runtime + SHA256SUMS)
+        run: |
+          set -euo pipefail
+          if [[ "${GITHUB_REF:-}" == refs/tags/* ]]; then
+            REL_VER="${GITHUB_REF#refs/tags/}"
+          else
+            REL_VER="v$(cat VERSION)-lnl-${GITHUB_SHA::7}"
+          fi
+          echo "REL_VER=$REL_VER" >> "$GITHUB_ENV"
+
+          # Fetch unmodified upstream 0.1.7 Tahoe runtime (ANV libvulkan_intel, AIR translator, VideoToolbox codecs)
+          UP_ZIP="build/upstream-0.1.7-tahoe.zip"
+          UP_SHA="2135f4f39cdfa47b3060b040f8fb71d19f6bd3e3fe0a74d514125bc2ec0949eb"
+          curl -fsSL -o "$UP_ZIP" \
+            "https://github.com/yusufklncc/intel-gpu-macos-driver/releases/download/v0.1.7/intel-gpu-macos-driver-0.1.7-tahoe.zip"
+          [ "$(shasum -a 256 "$UP_ZIP" | awk '{print $1}')" = "$UP_SHA" ] || { echo "Upstream zip sha256 mismatch!"; exit 1; }
+          mkdir -p build/up
+          ditto -x -k "$UP_ZIP" build/up
+          UP_ROOT="$(find build/up -maxdepth 1 -mindepth 1 -type d | head -n 1)"
+
+          mkdir -p build/release
+
+          # 1. EFI-Kexts zip (for OpenCore EFI/OC/Kexts/)
+          EFI_STAGE="build/stage/IntelXe-LNL-${REL_VER}-EFI-Kexts"
+          rm -rf "$EFI_STAGE"
+          mkdir -p "$EFI_STAGE/EFI/OC/Kexts" "$EFI_STAGE/tools"
+          ditto build/out/IntelXe.kext  "$EFI_STAGE/EFI/OC/Kexts/IntelXe.kext"
+          ditto build/out/HybridPM.kext "$EFI_STAGE/EFI/OC/Kexts/HybridPM.kext"
+          ditto build/out/hpmstat       "$EFI_STAGE/tools/hpmstat"
+          ditto README.md               "$EFI_STAGE/README.md"
+          ditto README.zh-CN.md         "$EFI_STAGE/README.zh-CN.md"
+
+          # 2. macOS-Runtime zip (for /Library/Extensions/ + /Library/GPUBundles/)
+          RT_STAGE="build/stage/IntelXe-LNL-${REL_VER}-macOS-Runtime"
+          rm -rf "$RT_STAGE"
+          mkdir -p "$RT_STAGE/Extensions" "$RT_STAGE/GPUBundles" "$RT_STAGE/tools"
+          ditto build/out/IntelXeFB.kext "$RT_STAGE/Extensions/IntelXeFB.kext"
+          ditto build/nmx/NMXAccel.kext  "$RT_STAGE/Extensions/NMXAccel.kext"
+          ditto build/nmx/NMXAGDC.kext   "$RT_STAGE/Extensions/NMXAGDC.kext"
+
+          # Overlay freshly built NVMTLDriver + libnvmtl_translate.dylib onto upstream NVMTLDriverLib.bundle and re-sign
+          ditto "$UP_ROOT/Library/GPUBundles/NVMTLDriverLib.bundle" "$RT_STAGE/GPUBundles/NVMTLDriverLib.bundle"
+          rm -f "$RT_STAGE/GPUBundles/NVMTLDriverLib.bundle/Contents/MacOS/"*.bak*
+          install -m 755 build/out/NVMTLDriver "$RT_STAGE/GPUBundles/NVMTLDriverLib.bundle/Contents/MacOS/NVMTLDriver"
+          install -m 755 build/out/libnvmtl_translate.dylib "$RT_STAGE/GPUBundles/NVMTLDriverLib.bundle/Contents/MacOS/libnvmtl_translate.dylib"
+          codesign -f -s - "$RT_STAGE/GPUBundles/NVMTLDriverLib.bundle"
+
+          ditto "$UP_ROOT/Library/GPUBundles/nvmtl" "$RT_STAGE/GPUBundles/nvmtl"
+          rm -rf "$RT_STAGE/GPUBundles/nvmtl/aircache" "$RT_STAGE/GPUBundles/nvmtl/spvcache"
+          if [ -f "$UP_ROOT/Library/GPUBundles/nvmtl-allow.txt" ]; then
+            ditto "$UP_ROOT/Library/GPUBundles/nvmtl-allow.txt" "$RT_STAGE/GPUBundles/nvmtl-allow.txt"
+          fi
+          ditto build/out/libmtl_preload.dylib "$RT_STAGE/tools/libmtl_preload.dylib"
+
+          # Bundle one-command Safari SSV installer + pre-rewritten @loader_path decoder dylibs (no CLT required on target Mac)
+          mkdir -p "$RT_STAGE/safari-ssv/codecs"
+          install -m 755 user/tools/install-safari-ssv.sh "$RT_STAGE/safari-ssv/install-safari-ssv.sh"
+          install -m 755 user/tools/ssv-install.sh        "$RT_STAGE/safari-ssv/ssv-install.sh"
+          install -m 755 build/out/sigcheck               "$RT_STAGE/safari-ssv/sigcheck"
+          for f in libavutil.61.dylib libavcodec.63.dylib libintelxeav1dec.dylib; do
+            install -m 755 "$UP_ROOT/Library/GPUBundles/nvmtl/$f" "$RT_STAGE/safari-ssv/codecs/$f"
+          done
+          install_name_tool -id "@loader_path/libavutil.61.dylib" \
+            "$RT_STAGE/safari-ssv/codecs/libavutil.61.dylib"
+          install_name_tool -id "@loader_path/libavcodec.63.dylib" \
+            -change "/Library/GPUBundles/nvmtl/libavutil.61.dylib" "@loader_path/libavutil.61.dylib" \
+            "$RT_STAGE/safari-ssv/codecs/libavcodec.63.dylib"
+          install_name_tool -id "@loader_path/libintelxeav1dec.dylib" \
+            -change "/Library/GPUBundles/nvmtl/libavcodec.63.dylib" "@loader_path/libavcodec.63.dylib" \
+            -change "/Library/GPUBundles/nvmtl/libavutil.61.dylib" "@loader_path/libavutil.61.dylib" \
+            "$RT_STAGE/safari-ssv/codecs/libintelxeav1dec.dylib"
+          for f in libavutil.61.dylib libavcodec.63.dylib libintelxeav1dec.dylib; do
+            codesign -f -s - "$RT_STAGE/safari-ssv/codecs/$f"
+          done
+
+          ditto README.md                      "$RT_STAGE/README.md"
+          ditto README.zh-CN.md                "$RT_STAGE/README.zh-CN.md"
+
+          # Verify key binaries & Info.plist
+          file "$EFI_STAGE/EFI/OC/Kexts/IntelXe.kext/Contents/MacOS/IntelXe"
+          file "$EFI_STAGE/EFI/OC/Kexts/HybridPM.kext/Contents/MacOS/HybridPM"
+          file "$RT_STAGE/Extensions/IntelXeFB.kext/Contents/MacOS/IntelXeFB"
+          file "$RT_STAGE/Extensions/NMXAccel.kext/Contents/MacOS/NMXAccel"
+          file "$RT_STAGE/GPUBundles/NVMTLDriverLib.bundle/Contents/MacOS/NVMTLDriver"
+          file "$RT_STAGE/GPUBundles/NVMTLDriverLib.bundle/Contents/MacOS/libnvmtl_translate.dylib"
+          /usr/libexec/PlistBuddy -c "Print :IOKitPersonalities:XeProbe:XeProbeGuC" \
+            "$EFI_STAGE/EFI/OC/Kexts/IntelXe.kext/Contents/Info.plist"
+
+          # Pack clean macOS zips without resource forks / xattrs
+          ROOT="$PWD"
+          (cd build/stage && ditto -c -k --norsrc --noextattr --noacl --keepParent "IntelXe-LNL-${REL_VER}-EFI-Kexts" "$ROOT/build/release/IntelXe-LNL-${REL_VER}-EFI-Kexts.zip")
+          (cd build/stage && ditto -c -k --norsrc --noextattr --noacl --keepParent "IntelXe-LNL-${REL_VER}-macOS-Runtime" "$ROOT/build/release/IntelXe-LNL-${REL_VER}-macOS-Runtime.zip")
+          (cd build/release && shasum -a 256 *.zip > SHA256SUMS.txt)
+          ls -lh build/release/
+          cat build/release/SHA256SUMS.txt
+
+      - name: Upload Release zip artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: IntelXe-LNL-${{ env.REL_VER }}
+          path: |
+            build/release/*.zip
+            build/release/SHA256SUMS.txt
+          retention-days: 30
+
+      - name: Create Draft GitHub Release on tag push
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          TAG="${GITHUB_REF#refs/tags/}"
+          gh release create "$TAG" \
+            build/release/*.zip \
+            build/release/SHA256SUMS.txt \
+            --draft \
+            --prerelease \
+            --title "$TAG — Intel Arc 130V / 140V (Lunar Lake) for macOS 26 Tahoe" \
+            --generate-notes

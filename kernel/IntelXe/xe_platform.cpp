@@ -138,8 +138,9 @@ constexpr XePlatformDesc mtl(uint16_t gfx) {   // mtl_desc (MTL and ARL)
 	d.gscMajor = 102;
 	d.gscMinor = 1;
 	d.dmcFw = "i915/mtl_dmc.bin";   // display 14.00
-	d.missing = "Xe_LPG integrated (12.70): integrated memory path (no VRAM/BAR2), xelpg PAT (5) / MTL MOCS (uc 9), "
-		"MTL LRC images and workarounds, GSC proxy for HuC, i915 GuC 70.53";
+	d.missing = "Xe_LPG integrated (12.70/12.71): experimental M2-M3 integrated memory, 3-level PPGTT, xelpg PAT/MOCS, "
+		"MTL LRC, and Display 14.00 adopt-only GOP mode; still missing Media GT/GSC/HuC; to try it boot with -intelxe_allow_mtl";
+	if (gfx) d.testerBootArg = "intelxe_allow_mtl";
 	return mediaXelpmp(graphicsXelpg(d));
 }
 constexpr XePlatformDesc lnl() {   // lnl_desc
@@ -166,9 +167,10 @@ constexpr XePlatformDesc lnl() {   // lnl_desc
 	d.dmcFw = "i915/xe2lpd_dmc.bin";   // display 20.00
 	d.wa15015404425 = true;   // xe_device_wa_oob.rules: 15015404425 PLATFORM(LUNARLAKE)
 	// lnl_desc sets neither has_llc nor has_cached_pt: no shared LLC, CPU-WC page tables (xe_platform.h memory model)
-	d.missing = "Xe2_LPG integrated (20.04): integrated memory path (system-memory BOs and page tables, stolen DSM behind "
-		"the LMEMBAR, flat CCS in system memory), 32 PAT entries without PTA, Xe2_LPG/Xe2_LPM workarounds, GSC firmware "
-		"(HuC, media C6), xe/lnl firmware, xe2lpd display (docs/design/DESIGN-lunar-lake.md)";
+	d.missing = "Xe2_LPG integrated (20.04): experimental M2-M4 integrated memory, system flat CCS, unified-memory "
+		"surfvram, and adopt-only eDP/HiDPI display; still missing GSC/HuC media GT and full xe2lpd modeset/backlight/sleep; "
+		"to try it boot with -intelxe_allow_lnl (docs/design/DESIGN-lunar-lake.md)";
+	d.testerBootArg = "intelxe_allow_lnl";
 	return mediaXelpmp(graphicsXe2(d));
 }
 constexpr XePlatformDesc bmg(bool g21) {   // bmg_desc

@@ -11,6 +11,7 @@
 #include <kern/thread_call.h>
 #include <IOKit/pci/IOPCIDevice.h>
 #include "xe_platform.h"
+#include "xe_memregion.h"
 #include "xe_pmt.h"
 #include "xe_pcode.h"   // PCODE_MAILBOX, PCODE_DATA0/1, PCODE_READY, DGFX_*, the power-limit words
 #include "xe_sensors.h"   // debug.intelxe.sensors / sensors_raw: the sample and its text
@@ -27,6 +28,7 @@ static constexpr uint32_t MEDIA_GT_GSI_OFFSET = 0x380000;
 static constexpr uint32_t FORCEWAKE_ACK_RENDER = 0xd84;
 static constexpr uint32_t FORCEWAKE_ACK_GT_MTL = 0xdfc;    // Xe2 GT domain ack (graphics_verx100 >= 1270)
 static constexpr uint32_t GLOBAL_MOCS0 = 0x4000;           // XEHP_GLOBAL_MOCS(i), MCR, multicast write
+static constexpr uint32_t LNCFCMOCS0 = 0xb020;             // XEHP_LNCFCMOCS(i), MCR (MTL L3CC MOCS)
 static constexpr uint32_t PAT_ATS = 0x47fc, PAT_PTA = 0x4820;
 static constexpr uint32_t GUC_STATUS = 0xc000;             // AUTH 31:30, MIA 18:16, UKERNEL 15:8, BOOTROM 7:1
 static constexpr uint32_t BOOT_HASH_CHK = 0xc010, GUC_HEADER_INFO = 0xc014;
@@ -37,6 +39,7 @@ static constexpr uint32_t UOS_RSA_SCRATCH0 = 0xc200;
 static constexpr uint32_t DMA_ADDR_0_LOW = 0xc300, DMA_ADDR_0_HIGH = 0xc304, DMA_ADDR_1_LOW = 0xc308, DMA_ADDR_1_HIGH = 0xc30c;
 static constexpr uint32_t DMA_COPY_SIZE = 0xc310, DMA_CTRL = 0xc314;
 static constexpr uint32_t DMA_GUC_WOPCM_OFFSET = 0xc340;   // OFFSET 31:14, VALID bit 0
+static constexpr uint32_t GUC_TLB_INV_CR = 0xcee8;         // pre-Xe2 GGTT TLB invalidation register
 static constexpr uint32_t PVC_GUC_TLB_INV_DESC0 = 0xcf7c, PVC_GUC_TLB_INV_DESC1 = 0xcf80;
 static constexpr uint32_t XELP_EU_ENABLE = 0x9134;
 static constexpr uint32_t XELP_GT_GEOMETRY_DSS_ENABLE = 0x913c;
@@ -80,6 +83,9 @@ struct DmaMap {
 	bool lookup(uint64_t off, uint64_t *addr, uint64_t *run) const;
 };
 
+extern const XePlatformDesc *gXePlat;
+const uint8_t *xeProbeGucImage(const char *stem, uint32_t *size);
+
 class IntelXe : public IOService {
 	OSDeclareDefaultStructors(IntelXe)
 public:
@@ -93,7 +99,9 @@ private:
 	IOPCIDevice *pci {nullptr};
 	IOMemoryMap *bar0 {nullptr}, *bar2 {nullptr};
 	IOBufferMemoryDescriptor *fwMem {nullptr}, *adsMem {nullptr}, *ctMem {nullptr}, *miscMem {nullptr}, *lrcMem {nullptr};
-	IOBufferMemoryDescriptor *lrc1Mem {nullptr}, *sysPage {nullptr};
+	IOBufferMemoryDescriptor *lrc1Mem {nullptr}, *sysPage {nullptr}, *umMem {nullptr};
+	DmaMap umDma;
+	uint32_t ggttWrites {0};
 	uint32_t h2gTail {0}, g2hHead {0}, fence {0};
 	uint32_t fwCount[2] {}, mediaEngCount {0};   // forcewake references (gFwLock): primary/media GT, media engines
 	uint32_t ringTail {0};        // bytes; nonzero once step 6 has registered and enabled context 0
@@ -103,18 +111,27 @@ private:
 	uint32_t mVdbox {0}, mVebox {0};   // enabled physical instances (GT_VEBOX_VDBOX_DISABLE on the media GT)
 	bool mCtOn {false};
 public:
-	void mediaDown() { mCtOn = mHucOn = mSlpcOn = false; }   // after suspend: reloaded by mediaUp on next use
+	void mediaDown() { mCtOn = mHucOn = mSlpcOn = mGscCtxReg = mGscOn = mHucGscOn = false; }   // after suspend: reloaded by mediaUp / gpuResume
 	int sensorsString(char *buf, size_t len);   // debug.intelxe.sensors: GT clock, temperatures, energy and power
 	void sensorsSample(XeSensorsSample *x);    // what sensors and sensors_raw report (xe_sensors.h); takes gDevLock
 	void sensorsSampleLocked(XeSensorsSample *x);
+	bool throttleRead(uint32_t *out);          // GT0_PERF_LIMIT_REASONS (0x1381a8), non-forcewake, takes gDevLock
 	XeEnergyMeter energy;   // card and package energy sums and average power (xe_pmt.h), under gPmtLock
 	// xe_pcode.c xe_pcode_read: one mailbox read under gPcodeLock, PCODE_DEFAULT_TIMEOUT_MS; ENODATA while asleep
 	int pcodeRead(uint32_t mbox, uint32_t *val0, uint32_t *val1);
 	void powerLimitsRead(XePowerLimits *out);   // the power limits for debug.intelxe.sensors (cached 1 s), read only
 private:
 	IOBufferMemoryDescriptor *mHucMem {nullptr}, *mSlpcMem {nullptr};
+	IOBufferMemoryDescriptor *mGscLrcMem {nullptr}, *mGscBbMem {nullptr}, *mGscPktMem {nullptr};
+	uint64_t mGscStolenOff {0}, mGscStolenGpu {0}, mGscStolenIo {0};
+	uint32_t mGscRingTail {0}, mGscSeq {0};
 	bool mHucOn {false}, mSlpcOn {false};
-	uint32_t rd(uint32_t off) { return *reinterpret_cast<volatile uint32_t *>(bar0->getVirtualAddress() + off); }
+	bool mHasGsccs {false}, mGscOn {false}, mGscCtxReg {false}, mHucGscOn {false};
+	uint32_t rd(uint32_t off) {
+		if (gXePlat && gXePlat->wa15015404425)
+			for (int i = 0; i < 4; i++) *reinterpret_cast<volatile uint32_t *>(bar0->getVirtualAddress() + 0x130030) = 0;
+		return *reinterpret_cast<volatile uint32_t *>(bar0->getVirtualAddress() + off);
+	}
 	void wr(uint32_t off, uint32_t v) { *reinterpret_cast<volatile uint32_t *>(bar0->getVirtualAddress() + off) = v; }
 	bool waitFor(uint32_t off, uint32_t mask, uint32_t val, uint32_t us, uint32_t *last = nullptr);
 	bool mapBar0();
@@ -157,12 +174,17 @@ private:
 	int idledlyStep();         // step 22: adjust_idledly once more on every engine that is up (test lever)
 	void ctDrain(uint32_t gt = 0);
 	bool mediaEngineWake(bool on);
+	bool gscWake(bool on);
 	int mediaGucLoad();
 	int mediaFirstBatch();
 	void gucPollGt(uint32_t gt);
 	void mediaIrqEnable();
 	int hucUpload();
 	void hucAuth();
+	int gscSubmitBb(const uint32_t *cmds, uint32_t nCmds, uint32_t timeoutMs);
+	int gscLoad();
+	bool hucAuthViaGsc();
+	void mediaSlpcUnlockMax();
 	void mediaPcStart();
 	void mediaFreqReport();
 	int firstBatch();
@@ -235,7 +257,7 @@ public:
 	// xe_device_wmb on dGFX: the CPU's write-combined stores to VRAM through BAR2 are pushed out (sfence) and ordered
 	// before what follows by a posted MMIO write (VF_CAP_REG 0x1901f8, which needs no forcewake), as xe does after
 	// writing a ring or a CT buffer in VRAM (xe_lrc_write_ring, h2g_write).
-	void deviceWmb() { asm volatile("sfence" : : : "memory"); wr(0x1901f8, 0); }
+	void deviceWmb() { asm volatile("sfence" : : : "memory"); if (!gXePlat || xePlatformWmbMmio(gXePlat)) wr(0x1901f8, 0); }
 	// xe_device_l2_flush (Wa_16023588340): XE2_GLOBAL_INVAL under GT forcewake, waited up to 1 ms; false on timeout
 	bool l2Flush();
 	void ggttClear(uint32_t ggtt, uint32_t len, uint32_t gt = 0);
@@ -246,6 +268,9 @@ public:
 	bool mediaOn() { return mCtOn; }
 	bool hucRunning() { return mHucOn; }
 	uint32_t hucVer {0};   // CSS sw_version of the uploaded HuC (major 23:16, minor 15:8, patch 7:0)
+	uint16_t gfxVerx100 {0};   // primary GT GMD_ID arch*100 + release (e.g. 1271 on MTL 7D55)
+	uint8_t gfxRev {0};        // primary GT GMD_ID stepping (bits 5:0)
+	uint8_t mediaRev {0};  // media GT GMD_ID stepping (bits 5:0), reported by DRM_XE_DEVICE_QUERY_GT_LIST
 	bool mediaUp();
 	bool mediaWake(bool on);
 	// Interrupts (MSI, xe_irq.c dg1_irq_handler): engine user interrupts wake the waiters, GuC-to-host interrupts of
@@ -284,8 +309,14 @@ static constexpr uint32_t fwG = 0x800000, adsG = 0x900000, ctG = 0x1400000, misc
 static constexpr uint32_t hwspOff = 0, targetOff = 0x1000;                             // inside misc
 static constexpr uint32_t ringSize = 0x4000, lrcSize = 0x2000;                         // copy class: PPHWSP + 1 page
 // Misc pages: BCS0 HWSP at 0, test target at 0x1000, per-engine HWSPs from 0x2000 (RCS0, CCS0-3), zeroed golden
-// contexts per GuC class (xe_gt_lrc_size: copy 8 KB, render 16 KB, compute 12 KB on Xe2).
+// contexts per GuC class (xe_gt_lrc_size: copy 8 KB; render 16 KB / compute 12 KB on Xe2, 56 KB each on MTL/Xe_LPG).
 static constexpr uint32_t goldenOff = 0x8000, goldenRcsOff = 0xa000, goldenCcsOff = 0xe000, miscSize = 0x11000;
+static inline uint32_t xeGoldenCcsOff(const XePlatformDesc *p) {
+	return (p && p->graphicsVerx100 && p->graphicsVerx100 < 2000) ? 0x18000u : goldenCcsOff;
+}
+static inline uint32_t xeMiscSize(const XePlatformDesc *p) {
+	return (p && p->graphicsVerx100 && p->graphicsVerx100 < 2000) ? 0x26000u : miscSize;
+}
 
 // The primary GT's engines (xe_hw_engine.c engine_infos) this driver drives.
 struct XeEngine {
@@ -318,14 +349,20 @@ static constexpr uint32_t lrcPoolG = 0x2000000, seqnoG = 0x1f00000;
 // misc (VCS0/VCS2/VECS0/VECS1 HWSPs, test target, zeroed golden contexts for the video and video-enhance classes,
 // xe_gt_lrc_size 8 KB each on Xe2), test LRCs (VCS0, VCS2).
 static constexpr uint32_t mAdsG = 0xb000000, mCtG = 0xc000000, mMiscG = 0xc100000, mLrcG = 0xc200000;
-static constexpr uint32_t mTargetOff = 0x4000, mGoldenVcsOff = 0x6000, mGoldenVecsOff = 0x8000, mMiscSize = 0xa000;
+static constexpr uint32_t mTargetOff = 0x4000, mGscHwspOff = 0x5000, mGscSeqOff = 0x5f00, mGoldenVcsOff = 0x6000, mGoldenVecsOff = 0x8000, mGoldenGscOff = 0xa000, mMiscSize = 0xc000;
 static constexpr uint32_t MED_GUC_HOST_INTERRUPT = 0x190304, MED_VF_SW_FLAG0 = 0x190310;   // absolute (>= 0x40000)
-// Media SLPC shared data (8 KB) and the HuC image (whole xe/bmg_huc.bin, GSC CPD layout, ~572 KB).
+// Media SLPC shared data (8 KB) and the HuC image (whole xe/{bmg,lnl}_huc.bin, GSC CPD layout, ~572-628 KB).
 static constexpr uint32_t mSlpcG = 0xc300000, mHucG = 0xc400000;
 // engact: the GuC engine activity buffers (12 KB each: metadata page, activity data), primary after its SLPC page
 // (0x1580000, 8 KB), media after the HuC image
 static constexpr uint32_t eaG = 0x1590000, mEaG = 0xc500000;
+// LNL GSC (xe_gsc.c): GSCCS0 LRC (24 KB), HECI packet I/O (8 KB), batch buffer (4 KB), 4 MB stolen private BO.
+static constexpr uint32_t mGscLrcG = 0xc600000, mGscPktG = 0xc700000, mGscBbG = 0xc710000, mGscPrivG = 0xc800000;
+static constexpr uint32_t GSCCS_RING_BASE = 0x11a000;
+static constexpr uint32_t HECI1_FWSTS1 = 0x116c40, HECI1_FWSTS2 = 0x116c48, HECI1_FWSTS3 = 0x116c60,
+	HECI1_FWSTS4 = 0x116c64, HECI1_FWSTS5 = 0x116c68, HECI1_FWSTS6 = 0x116c6c;
 static constexpr uint32_t HUC_KERNEL_LOAD_INFO = 0xc1dc;   // HUC_LOAD_SUCCESSFUL bit 0 (media GT: +0x380000)
+bool xeStolenAlloc(uint64_t len, uint64_t align, uint64_t *offOut, uint64_t *gpuAddrOut, uint64_t *ioAddrOut);
 extern int gMediaSlpc;
 extern int gSlpcMin, gSlpcMax, gSlpcIgnoreEff, gSlpcStrategy, gSlpcProfile, gSlpcParamId, gSlpcParamVal;
 extern int gGucRc, gRc6Ctl, gFwHold, gMmioAddr, gRangeInval, gHugePages, gCtxPolicies, gJobTimeoutMs, gRcYield;
@@ -342,6 +379,8 @@ extern int gDirect, gDirectIdleUs;   // debug.intelxe.direct, direct_idle_us (xe
 int xeDirectSet(int on);
 // rb7p: boot-arg -intelxe_nowhitelist: 0 = no RING_FORCE_TO_NONPRIV programming (as rb7o); 1 = xe_reg_whitelist.c (default)
 extern int gNonpriv;
+// Meteor Lake (Xe_LPG 12.70/12.71) LRC tuning value for XEHP_L3SQCREG5 (0xb158, L3_PWM_TIMER_INIT_VAL = 0x7f)
+extern uint32_t gMtlL3sqcreg5;
 
 // Locks (IntelXe_start). gDevLock: bring-up, media bring-up, debug steps. gH2gLock/gG2hLock: the two directions of each
 // GuC's CT (primary 0, media 1). gFwLock: forcewake reference counts. gSayLock: the step report and G2H log. gDispLock:
@@ -439,7 +478,9 @@ int xeResume();   // xe_core.cpp: stop submissions, let the GPU go idle, then GD
 extern uint8_t gHwconfig[4096];
 extern uint32_t gHwconfigLen;
 void say(const char *fmt, ...) __printflike(1, 2);
+bool hasClflushopt();
 void flushRange(void *p, size_t len);
+void zeroStreaming(void *p, size_t len);
 // Flush the 16 dwords of a G2H message at ring index head, split at the ring's end: a plain 64-byte flush from the last
 // dwords ran past the buffer into an unmapped page (panic in gucPollGt on the media CT, 2026-10-28).
 static inline void flushRing(volatile uint32_t *ring, uint32_t head, uint32_t size) {
