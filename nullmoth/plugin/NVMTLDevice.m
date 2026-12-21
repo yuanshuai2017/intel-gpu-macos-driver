@@ -1378,6 +1378,10 @@ static BOOL nvmtl_desc_fbo(MTLTextureDescriptor *d) {
     SEL s = sel_registerName("framebufferOnly");
     return d && [d respondsToSelector:s] && ((BOOL (*)(id, SEL))objc_msgSend)(d, s);
 }
+static BOOL nvmtl_desc_drawable(MTLTextureDescriptor *d) {
+    SEL s = sel_registerName("isDrawable");
+    return d && [d respondsToSelector:s] && ((BOOL (*)(id, SEL))objc_msgSend)(d, s);
+}
 static int nvmtl_privpark_take_ex(uint32_t w, uint32_t h, uint32_t vkf, uint32_t bpp, int a8, int stex,
                                   uint8_t depth, uint8_t samples, uint8_t aspect, uint8_t mips, nvk_image *out_img);
 static int nvmtl_privpark_take(uint32_t w, uint32_t h, uint32_t vkf, uint32_t bpp, int a8, int stex, nvk_image *out_img);
@@ -1400,6 +1404,7 @@ static size_t nvmtl_sv_min_bytes(void);
     t->_ropt = (MTLResourceOptions)d.cpuCacheMode | ((MTLResourceOptions)d.hazardTrackingMode << MTLResourceHazardTrackingModeShift)
              | ((MTLResourceOptions)d.storageMode << MTLResourceStorageModeShift);
     t->_fbo = nvmtl_desc_fbo(d);
+    t->_drawable = nvmtl_desc_drawable(d);
     t->_fmt = d.pixelFormat;
     uint32_t dvk = 0, dasp = 0;
     if (nvmtl_depthfmt(d.pixelFormat, &dvk, &dasp) == 0) {
@@ -1971,20 +1976,26 @@ static int nvmtl_surface_image_create(NVMTLTexture *t, IOSurfaceRef surf, NSUInt
 }
 
 // A CAMetalLayer drawable with framebufferOnly=NO is, on real Metal, usable as a render target AND a compute/Core Image
-// destination. QuartzCore hands this driver a descriptor whose usage is only ShaderRead for it, so Core Image refuses the
-// texture ("texture usage must include MTLTextureUsageShaderWrite") and Photo Booth's preview stays black. The surface's
-// image is already writable whenever its format allows (see nvmtl_surface_image_create), so say so.
+// destination. QuartzCore hands this driver a descriptor whose usage is Unknown (0) or only ShaderRead for it, so Core
+// Image refuses the texture ("texture usage must include MTLTextureUsageShaderWrite", since -usage falls back to
+// ShaderRead for 0) and Photo Booth's preview stays black. The surface's image is already writable whenever its format
+// allows (see nvmtl_surface_image_create), so say so.
 // WindowServer keeps the usage it asked for: it wraps hundreds of surfaces a second, none of them Core Image targets.
-static NSUInteger nvmtl_surface_usage(NSUInteger usage, BOOL fbo, BOOL storage) {
-    // Unknown permits shader writes too. Adding only ShaderRead/RenderTarget to a
-    // non-storage surface would forbid its optimal-tiled storage twin below
-    // (ImageIO's RGBA16Unorm outputs), silently sending those writes to a dummy.
-    if (usage == MTLTextureUsageUnknown) return usage;
+static BOOL nvmtl_surface_usage_widen_on(BOOL fbo) {
     // NVMTL_SURFACE_USAGE_WIDEN=0 (B580 nm266): keep the descriptor's usage as before (upstream 2.6.5 #433 has no switch)
     static int ws = -1, widen = -1;
     if (widen < 0) { const char *e = getenv("NVMTL_SURFACE_USAGE_WIDEN"); widen = !(e && e[0] == '0'); }
     if (ws < 0) { const char *me = getprogname(); ws = me && !strcmp(me, "WindowServer"); }
-    if (!fbo && !ws && widen) {
+    return !fbo && !ws && widen;
+}
+static NSUInteger nvmtl_surface_usage(NSUInteger usage, BOOL fbo, BOOL storage) {
+    // Unknown permits shader writes too. Adding only ShaderRead/RenderTarget to a
+    // non-storage surface would forbid its optimal-tiled storage twin below
+    // (ImageIO's RGBA16Unorm outputs), silently sending those writes to a dummy.
+    // When the backing IS a storage image, widen Unknown as well so Core Image's
+    // -usage check sees MTLTextureUsageShaderWrite instead of the ShaderRead fallback.
+    if (usage == MTLTextureUsageUnknown && !storage) return usage;
+    if (nvmtl_surface_usage_widen_on(fbo)) {
         usage |= MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget;
         if (storage) usage |= MTLTextureUsageShaderWrite;
     }
@@ -2009,9 +2020,18 @@ static char nvmtl_surface_cache_key;
     t->_ropt = (MTLResourceOptions)d.cpuCacheMode | ((MTLResourceOptions)d.hazardTrackingMode << MTLResourceHazardTrackingModeShift)
              | ((MTLResourceOptions)d.storageMode << MTLResourceStorageModeShift);
     t->_fbo = nvmtl_desc_fbo(d);
+    t->_drawable = nvmtl_desc_drawable(d);
     uint32_t vkf = 0, bpp = 0; int a8 = 0;
     if (nvmtl_pixfmt(d.pixelFormat, &vkf, &bpp, &a8)) return nil;
-    int wantStex = (d.usage & MTLTextureUsageShaderWrite) != 0;
+    // B580: a wrapper that renders into or writes the surface makes its shared VRAM backing; a reader only imports one
+    // Only a read-only wrapper (ShaderRead, optionally with PixelFormatView) imports without making the backing. WAS
+    // "RenderTarget or ShaderWrite": CAMetalLayer's drawables (every Metal app's frames, MoltenVK's swapchain: Minecraft's
+    // Vulkan backend) come with MTLTextureUsageUnknown (0, any use), were treated as readers, found no backing (nobody else
+    // had made one) and fell back to private images and copies on both sides (2026-10-29 Vulkan capture).
+    const MTLTextureUsage readOnly = MTLTextureUsageShaderRead | MTLTextureUsagePixelFormatView;
+    const int writer = d.usage == MTLTextureUsageUnknown || (d.usage & ~readOnly) != 0;
+    int wantStex = (d.usage & MTLTextureUsageShaderWrite) != 0
+                || (writer && nvmtl_surface_usage_widen_on(t->_fbo) && !a8 && nvmtl_vk_format_is_storage(vkf));
     NSArray *key = surf ? @[@(IOSurfaceGetID(surf)), @(plane), @(w), @(h), @(d.pixelFormat), @(t->_ropt), @(t->_fbo)] : nil;
     NVMTLTexture *backing = key ? [cache objectForKey:key] : nil;
     // Failed BAR imports use a private image. Repeated wrappers of the same
@@ -2021,21 +2041,14 @@ static char nvmtl_surface_cache_key;
     if (backing && !backing->_vramOn) {
         NVMTLTexture *alias = (NVMTLTexture *)[backing newTextureViewWithPixelFormat:d.pixelFormat];
         if (alias) {
-            alias->_viewParent = nil; alias->_usage = nvmtl_surface_usage(d.usage, t->_fbo, alias->_stex); alias->_ropt = t->_ropt; alias->_fbo = t->_fbo;
+            alias->_viewParent = nil; alias->_usage = nvmtl_surface_usage(d.usage, t->_fbo, alias->_stex); alias->_ropt = t->_ropt; alias->_fbo = t->_fbo; alias->_drawable = t->_drawable;
             nvmtl_texture_desc_swizzle(alias, d);
             return alias;
         }
     }
-    // B580: a wrapper that renders into or writes the surface makes its shared VRAM backing; a reader only imports one
-    // Only a read-only wrapper (ShaderRead, optionally with PixelFormatView) imports without making the backing. WAS
-    // "RenderTarget or ShaderWrite": CAMetalLayer's drawables (every Metal app's frames, MoltenVK's swapchain: Minecraft's
-    // Vulkan backend) come with MTLTextureUsageUnknown (0, any use), were treated as readers, found no backing (nobody else
-    // had made one) and fell back to private images and copies on both sides (2026-10-29 Vulkan capture).
-    const MTLTextureUsage readOnly = MTLTextureUsageShaderRead | MTLTextureUsagePixelFormatView;
-    const int writer = d.usage == MTLTextureUsageUnknown || (d.usage & ~readOnly) != 0;
     { static _Atomic unsigned said; if (surf && atomic_fetch_add(&said, 1) < 12)
-        nvlog("surface texture: surface %u %zux%zu usage 0x%lx framebufferOnly %d -> %s", (unsigned)IOSurfaceGetID(surf), w, h,
-              (unsigned long)d.usage, (int)t->_fbo, writer ? "writer (makes the shared VRAM backing if none)" : "reader (imports one)"); }
+        nvlog("surface texture: surface %u %zux%zu usage 0x%lx framebufferOnly %d drawable %d -> %s", (unsigned)IOSurfaceGetID(surf), w, h,
+              (unsigned long)d.usage, (int)t->_fbo, (int)t->_drawable, writer ? "writer (makes the shared VRAM backing if none)" : "reader (imports one)"); }
     if (nvmtl_surface_image_create(t, surf, plane, (uint32_t)w, (uint32_t)h, vkf, bpp, a8, wantStex, writer)) {
         nvlog("newTextureWithDescriptor:iosurface:plane: image create FAILED (%zux%zu)", w, h); return nil; }
     t->_q = nvmtl_device_queue();
