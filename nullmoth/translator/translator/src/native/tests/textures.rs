@@ -8816,3 +8816,91 @@ declare { float, i8 } @air.sample_compare_depth_2d.f32(ptr addrspace(1), ptr add
     .expect("1-element byval sampler array with sample_compare_depth_2d must translate");
     assert!(!spv.is_empty());
 }
+
+#[test]
+fn native_angle_texture_env_element0_bitcast_from_alloca_root() {
+    // ANGLE Metal lowers WebGL2 `uniform sampler2D u_texture[N]` (e.g. xterm.js in VSCode) by storing
+    // element 0 of the texture array via `bitcast ptr %ANGLE_textureEnvs to ptr` (zero-offset root
+    // alloca) while the inlined helper loads it via a 5-index GEP `0, 0, 0, 0, 0`.
+    let ll = r#"
+%struct.ANGLE_TextureEnvs = type { %"struct.metal::array" }
+%"struct.metal::array" = type { [2 x %struct.ANGLE_TextureEnv] }
+%struct.ANGLE_TextureEnv = type { ptr, ptr }
+%"struct.metal::sampler" = type { ptr addrspace(2) }
+%"struct.metal::texture2d" = type { ptr addrspace(1) }
+
+define <4 x float> @main0(<2 x float> %uv, i32 %page, ptr byval([2 x ptr addrspace(1)]) %tex_arr, ptr byval([2 x ptr addrspace(2)]) %samp_arr) {
+entry:
+  %envs = alloca %struct.ANGLE_TextureEnvs, align 8
+  %lt = bitcast ptr %envs to ptr
+  call void @llvm.lifetime.start.p0(i64 32, ptr nonnull %lt)
+  %t0_slot = bitcast ptr %envs to ptr
+  store ptr %tex_arr, ptr %t0_slot, align 8
+  %s0_gep = getelementptr inbounds %struct.ANGLE_TextureEnvs, ptr %envs, i64 0, i32 0, i32 0, i64 0, i32 1
+  %s0_slot = bitcast ptr %s0_gep to ptr
+  store ptr %samp_arr, ptr %s0_slot, align 8
+  %t1_src = getelementptr inbounds [2 x ptr addrspace(1)], ptr %tex_arr, i64 0, i64 1
+  %t1_gep = getelementptr inbounds %struct.ANGLE_TextureEnvs, ptr %envs, i64 0, i32 0, i32 0, i64 1, i32 0
+  %t1_slot = bitcast ptr %t1_gep to ptr
+  store ptr %t1_src, ptr %t1_slot, align 8
+  %s1_src = getelementptr inbounds [2 x ptr addrspace(2)], ptr %samp_arr, i64 0, i64 1
+  %s1_gep = getelementptr inbounds %struct.ANGLE_TextureEnvs, ptr %envs, i64 0, i32 0, i32 0, i64 1, i32 1
+  %s1_slot = bitcast ptr %s1_gep to ptr
+  store ptr %s1_src, ptr %s1_slot, align 8
+  %res = call fastcc <4 x float> @helper(<2 x float> %uv, i32 %page, ptr nonnull readonly align 8 %envs)
+  ret <4 x float> %res
+}
+
+define internal fastcc <4 x float> @helper(<2 x float> %uv, i32 %page, ptr noundef nonnull readonly align 8 %envs) {
+entry:
+  %cmp = icmp eq i32 %page, 0
+  br i1 %cmp, label %p0, label %p1
+p0:
+  %tp0 = getelementptr inbounds %struct.ANGLE_TextureEnvs, ptr %envs, i64 0, i32 0, i32 0, i64 0, i32 0
+  %t0p = load ptr, ptr %tp0, align 8
+  %sp0 = getelementptr inbounds %struct.ANGLE_TextureEnvs, ptr %envs, i64 0, i32 0, i32 0, i64 0, i32 1
+  %s0p = load ptr, ptr %sp0, align 8
+  %s0g = getelementptr inbounds %"struct.metal::sampler", ptr %s0p, i64 0, i32 0
+  %s0 = load ptr addrspace(2), ptr %s0g, align 8
+  %t0g = getelementptr inbounds %"struct.metal::texture2d", ptr %t0p, i64 0, i32 0
+  %t0 = load ptr addrspace(1), ptr %t0g, align 8
+  %r0 = tail call { <4 x float>, i8 } @air.sample_texture_2d.v4f32(ptr addrspace(1) %t0, ptr addrspace(2) %s0, <2 x float> %uv, i1 true, <2 x i32> zeroinitializer, i1 false, float 0.000000e+00, float 0.000000e+00, i32 0)
+  %v0 = extractvalue { <4 x float>, i8 } %r0, 0
+  ret <4 x float> %v0
+p1:
+  %tp1 = getelementptr inbounds %struct.ANGLE_TextureEnvs, ptr %envs, i64 0, i32 0, i32 0, i64 1, i32 0
+  %t1p = load ptr, ptr %tp1, align 8
+  %sp1 = getelementptr inbounds %struct.ANGLE_TextureEnvs, ptr %envs, i64 0, i32 0, i32 0, i64 1, i32 1
+  %s1p = load ptr, ptr %sp1, align 8
+  %s1g = getelementptr inbounds %"struct.metal::sampler", ptr %s1p, i64 0, i32 0
+  %s1 = load ptr addrspace(2), ptr %s1g, align 8
+  %t1g = getelementptr inbounds %"struct.metal::texture2d", ptr %t1p, i64 0, i32 0
+  %t1 = load ptr addrspace(1), ptr %t1g, align 8
+  %r1 = tail call { <4 x float>, i8 } @air.sample_texture_2d.v4f32(ptr addrspace(1) %t1, ptr addrspace(2) %s1, <2 x float> %uv, i1 true, <2 x i32> zeroinitializer, i1 false, float 0.000000e+00, float 0.000000e+00, i32 0)
+  %v1 = extractvalue { <4 x float>, i8 } %r1, 0
+  ret <4 x float> %v1
+}
+
+declare void @llvm.lifetime.start.p0(i64 immarg, ptr nocapture)
+declare { <4 x float>, i8 } @air.sample_texture_2d.v4f32(ptr addrspace(1), ptr addrspace(2), <2 x float>, i1, <2 x i32>, i1, float, float, i32)
+
+!air.fragment = !{!0}
+!0 = !{ptr @main0, !1, !2}
+!1 = !{!3}
+!2 = !{!4, !5, !6, !7}
+!3 = !{!"air.render_target", i32 0, i32 0, !"air.arg_type_name", !"float4"}
+!4 = !{i32 0, !"air.fragment_input", !"air.location_index", i32 0, i32 1, !"air.arg_type_name", !"float2"}
+!5 = !{i32 1, !"air.fragment_input", !"air.location_index", i32 1, i32 1, !"air.flat", !"air.arg_type_name", !"int"}
+!6 = !{i32 2, !"air.texture", !"air.location_index", i32 0, i32 2, !"air.sample", !"air.arg_type_name", !"array<texture2d<float, sample>, 2>", !"air.arg_name", !"tex_arr"}
+!7 = !{i32 3, !"air.sampler", !"air.location_index", i32 0, i32 2, !"air.arg_type_name", !"array<sampler, 2>", !"air.arg_name", !"samp_arr"}
+"#;
+    let inlined = crate::inline_and_forward_object_fields(ll)
+        .expect("helper with ANGLE_TextureEnvs must inline and forward fields");
+    let spv = crate::translate_native_no_retry_constructed_with_options(
+        &inlined,
+        Stage::Fragment,
+        crate::passes::TransformOptions::default(),
+    )
+    .expect("ANGLE texture-env element 0 bitcast from alloca root must translate");
+    assert!(!spv.is_empty());
+}
