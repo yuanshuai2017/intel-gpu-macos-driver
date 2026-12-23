@@ -9068,9 +9068,22 @@ static void clientMapsPrune(XeClientState *c) {
 	c->orphanMaps = left;
 }
 
-// c->lock. A new CPU map of bo (in the window, cleared): its cookie, 0 if no memory.
+// A fresh descriptor per CPU map of a system BO: IOConnectMapMemory64 reuses an existing compatible kIOMapAnywhere
+// mapping of the same IOMemoryDescriptor, so two threads concurrently mapping one system BO (e.g. Mesa ANV's lockless
+// anv_device_map_bo CAS on an 8 MB slab shared across multiple VideoToolbox decoders) get the same VA, and the loser's
+// munmap tears down the winner's live mapping. Wrapping the BO's wired kernel mapping in a new descriptor gives each
+// GEM_MMAP_OFFSET cookie its own IOKit mapping, matching boVramDesc.
+static IOMemoryDescriptor *boSysDesc(const XeBo *bo) {
+	if (!bo || !bo->sys || !bo->size) return nullptr;
+	void *va = bo->sys->getBytesNoCopy();
+	if (!va) return nullptr;
+	return IOMemoryDescriptor::withAddressRange(reinterpret_cast<mach_vm_address_t>(va), bo->size,
+		kIODirectionInOut, kernel_task);
+}
+
+// c->lock. A new CPU map of bo (VRAM in the window or wired system memory, cleared): its cookie, 0 if no memory.
 static uint32_t boMapNew(XeClientState *c, XeBo *bo) {
-	IOMemoryDescriptor *md = boVramDesc(bo);
+	IOMemoryDescriptor *md = bo->vram ? boVramDesc(bo) : boSysDesc(bo);
 	auto *m = md ? static_cast<XeCpuMap *>(IOMallocZero(sizeof(XeCpuMap))) : nullptr;
 	const uint32_t idx = m ? c->maps.add(m) : 0;
 	if (!idx || idx >= kMapCookie) {
@@ -9126,10 +9139,14 @@ IOMemoryDescriptor *xeClientMemory(XeClientState *c, uint32_t handle, bool *wc, 
 			cm->used = true;
 			cm->md->retain();
 			m = cm->md;
-			// bar_revoke: a map whose BO left the window names its new system pages (cached, as the redirect left the
-			// object): a write-combined request would change the cache mode under the existing mapping
-			*wc = !cm->bo || cm->bo->vram;
-			if (cm->bo) cm->bo->touchNs = nowNs();
+			// bar_revoke: a VRAM BO moved to system memory keeps cached mapping on always-coherent platforms (BMG);
+			// on integrated GPUs without always-coherent sysmem (LNL), WC system BOs must be mapped write-combined.
+			*wc = !cm->bo || cm->bo->vram ||
+				(!xePlatformSysAlwaysCoherent(gXePlat) && cm->bo->caching == DRM_XE_GEM_CPU_CACHING_WC);
+			if (cm->bo) {
+				if (!cm->bo->vram) cm->bo->cpuTouched = true;
+				cm->bo->touchNs = nowNs();
+			}
 		}
 		IOLockUnlock(c->lock);
 		return m;
@@ -11874,8 +11891,10 @@ static int xeIoctlLocked(XeClientState *c, uint32_t request, uint8_t *buf) {
 				if (err) return err;
 				if (!(bo = static_cast<XeBo *>(c->bos.get(m->handle)))) return ENOENT;
 			}
-			if (!bo->vram) {   // system memory: its own pages, one descriptor (bo->sys) for every map, found by handle
+			if (!bo->vram) {   // system memory: one cookie + descriptor per map (isolates concurrent kIOMapAnywhere maps)
+				if (!bo->sys) return EINVAL;
 				bo->cpuTouched = true;
+				boMapsPrune(c, bo, false);
 				if (!fenceSignaled(bo->clear)) {
 					boGet(bo);
 					const XeFence clr = bo->clear;
@@ -11885,9 +11904,11 @@ static int xeIoctlLocked(XeClientState *c, uint32_t request, uint8_t *buf) {
 					if (err) return err;
 					if (closed) return ENOENT;
 				}
+				const uint32_t cookie = boMapNew(c, bo);
+				if (!cookie) return ENOMEM;
 				// On integrated GPUs (LNL), set bit 63 for WC system BOs so xemac_mmap requests kIOMapWriteCombineCache.
 				const bool sysWc = !xePlatformSysAlwaysCoherent(gXePlat) && bo->caching == DRM_XE_GEM_CPU_CACHING_WC;
-				m->offset = (uint64_t)m->handle << 12 | (sysWc ? 1ull << 63 : 0);
+				m->offset = (uint64_t)cookie << 12 | (sysWc ? 1ull << 63 : 0);
 				break;
 			}
 			// The CPU must not see the VRAM before its clear has landed (a CPU fault waits for the BO's kernel fences).
